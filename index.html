@@ -72,12 +72,6 @@
       button.action:hover {
         background-color: var(--c-accent-dark);
       }
-      .mapping-row {
-        display: flex;
-        gap: var(--s2);
-        margin-bottom: var(--s2);
-        align-items: center;
-      }
       select {
         flex: 1;
         padding: 8px;
@@ -90,33 +84,93 @@
         background-color: var(--c-warn);
         color: var(--c-warn-contrast);
         padding: 8px;
-        margin-top: 0;
+        margin-top: 8px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      input[type="password"] {
+        width: 100%;
+        padding: 8px;
+        box-sizing: border-box;
+        border: 1px solid var(--divider-color);
+        border-radius: 4px;
+        background: var(--bg);
+        color: var(--text-color);
+      }
+      .status {
+        font-size: 0.9em;
+        color: var(--c-accent);
+        overflow-wrap: anywhere;
+      }
+      .mapping {
+        border: 1px solid var(--divider-color);
+        border-radius: 4px;
+        padding: var(--s2);
+        margin-bottom: var(--s2);
+      }
+      select.wide {
+        width: 100%;
+        margin-bottom: 8px;
+      }
+      .caption {
+        font-size: 0.85em;
+        margin-bottom: 4px;
+      }
+      .check {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: normal;
+        margin-bottom: 4px;
+        cursor: pointer;
+      }
+      .status-list {
+        max-height: 150px;
+        overflow-y: auto;
+        border: 1px solid var(--divider-color);
+        border-radius: 4px;
+        padding: 4px;
+        margin-bottom: 8px;
+      }
+      .push {
+        padding: 8px;
+        margin: 12px 0 8px;
+        background: rgba(0, 0, 0, 0.03);
+        border-radius: 4px;
+      }
+      #logOutput {
+        font-size: 10px;
+        max-height: 200px;
+        overflow: auto;
+        background: rgba(0, 0, 0, 0.1);
+        padding: 8px;
       }
     </style>
   </head>
   <body>
     <div class="card">
       <button id="syncNowBtn" class="action" style="width: 100%; margin-bottom: 4px;">🔄 Sync Notion Now</button>
-      <div id="syncStatusText" style="font-size: 0.9em; color: var(--c-accent); text-align: center;"></div>
+      <div id="syncStatusText" class="status" style="text-align: center;"></div>
     </div>
 
     <div class="card">
       <h2>General Settings</h2>
       <div class="form-group">
-        <label>Auto-Sync Frequency (minutes)</label>
+        <label for="syncFrequency">Auto-Sync Frequency (minutes)</label>
         <input type="number" id="syncFrequency" value="1" min="1" max="60" />
       </div>
     </div>
 
     <div class="card">
       <h2>Notion Integration Credentials</h2>
-      
+
       <details style="margin-bottom: var(--s2); font-size: 0.9em; background: rgba(0,0,0,0.05); padding: var(--s2); border-radius: 4px;">
         <summary style="cursor: pointer; font-weight: 500; color: var(--c-primary);">How to get this token?</summary>
         <div style="margin-top: var(--s2); line-height: 1.4;">
           <strong>Step 1: Create a connection</strong>
           <ol style="margin-top: 4px; padding-left: 20px;">
-            <li>Go to <a href="https://www.notion.so/my-integrations" target="_blank" style="color: var(--c-primary);">Notion Integrations</a>.</li>
+            <li>Go to <a href="https://www.notion.so/my-integrations" target="_blank" rel="noopener" style="color: var(--c-primary);">Notion Integrations</a>.</li>
             <li>Click <strong>New connection</strong>.</li>
             <li>Name it (e.g. "Super Productivity Sync").</li>
             <li>For <strong>Authentication method</strong>, select <strong>Access token</strong>.</li>
@@ -133,544 +187,366 @@
       </details>
 
       <div class="form-group">
-        <label>Access Token</label>
-        <input type="password" id="notionToken" placeholder="secret_xxxxxxxxxxxxxxxx" />
+        <label for="notionToken">Access Token</label>
+        <input type="password" id="notionToken" autocomplete="off" />
       </div>
-      <button id="saveAuthBtn">Save Credentials & Connect</button>
-      <div id="authStatus" style="margin-top: var(--s1); font-size: 0.9em; color: var(--c-accent);"></div>
+      <button id="saveAuthBtn">Save Credentials &amp; Connect</button>
+      <button id="removeTokenBtn" class="secondary" hidden>Remove Token</button>
+      <div id="authStatus" class="status" style="margin-top: var(--s1);"></div>
     </div>
 
     <div class="card">
       <h2>List Mappings</h2>
       <p style="font-size: 0.9em; margin-top: 0;">Map a Notion Database to a Super Productivity Project.</p>
-      
+
       <div id="mappingsContainer"></div>
-      
+
       <div style="display: flex; justify-content: space-between; margin-top: var(--s2);">
         <button id="addMappingBtn" class="secondary" style="margin-top: 0;">Add Mapping</button>
         <button id="saveMappingsBtn" style="margin-top: 0;">Save Mappings</button>
       </div>
+      <div id="mappingStatus" class="status" style="margin-top: var(--s1);"></div>
     </div>
 
+    <button id="logBtn" class="secondary">View Debug Log</button>
+    <pre id="logOutput" hidden></pre>
+
     <script>
-      let config = {};
-      let spProjects = [];
-      let notionDatabases = [];
-      let debugLogs = [];
-      
-      function logDebug(msg) {
-        const time = new Date().toISOString();
-        const line = `[${time}] ${msg}`;
-        console.log(line);
-        debugLogs.push(line);
-      }
-      
-      const STORAGE_KEY = 'notion_sync_config';
+      // All Notion requests and the token live in plugin.js. This panel only edits the settings.
+      // Names coming from Notion or Super Productivity are always set as text, never as HTML.
+
+      const EMPTY_STATUS = '__EMPTY__';
+      const PAGE_BODY = '__PAGE_BODY__';
+
+      let config = { syncFrequency: 1, mappings: [] };
+      let projects = [];
+      let databases = [];
+      let hasToken = false;
+
+      const byId = (id) => document.getElementById(id);
+
+      // --- Messages to plugin.js ---
+
+      const pending = new Map();
+      let nextRequestId = 1;
 
       window.addEventListener('message', (event) => {
-        if (event.data && event.data.type === 'NOTION_SYNC_RESULT') {
-          logDebug('Sync Result: ' + event.data.message);
-          const statusEl = document.getElementById('syncStatusText');
-          if (statusEl) {
-            statusEl.textContent = event.data.message;
-            // clear after 10 seconds
-            setTimeout(() => {
-              if (statusEl.textContent === event.data.message) {
-                statusEl.textContent = '';
-              }
-            }, 10000);
-          }
-        }
-        if (event.data && event.data.type === 'NOTION_HOST_LOG') {
-          logDebug('[HOST] ' + event.data.message);
-        }
+        if (event.source !== window.parent) return;
+        const data = event.data;
+        if (!data || data.type !== 'NOTION_SYNC_RESPONSE' || !pending.has(data.id)) return;
+        const { resolve, reject, timer } = pending.get(data.id);
+        pending.delete(data.id);
+        clearTimeout(timer);
+        if (data.error) reject(new Error(data.error));
+        else resolve(data.result);
       });
 
-      async function loadConfig() {
-        return new Promise((resolve) => {
-          let resolved = false;
-          
-          const fallback = () => {
-            if (resolved) return;
-            resolved = true;
-            try {
-              const stored = localStorage.getItem(STORAGE_KEY);
-              resolve(stored ? JSON.parse(stored) : {});
-            } catch (e) { resolve({}); }
-          };
-          
-          const timeout = setTimeout(fallback, 1000); // 1s fallback to localStorage
-          
-          const listener = (event) => {
-            if (event.data && event.data.type === 'NOTION_CONFIG_DATA') {
-              if (resolved) return;
-              resolved = true;
-              clearTimeout(timeout);
-              window.removeEventListener('message', listener);
-              if (event.data.hostLogs && event.data.hostLogs.length > 0) {
-                event.data.hostLogs.forEach(log => logDebug('[HOST] ' + log));
-              }
-              if (event.data.spProjects) {
-                spProjects = event.data.spProjects;
-              }
-              resolve(event.data.config || {});
-            }
-          };
-          window.addEventListener('message', listener);
-          try {
-            window.parent.postMessage({ type: 'NOTION_GET_CONFIG' }, '*');
-          } catch (e) {
-            logDebug('postMessage error: ' + e);
-            fallback();
-          }
+      function request(action, payload, timeoutMs = 60000) {
+        return new Promise((resolve, reject) => {
+          const id = nextRequestId++;
+          const timer = timeoutMs && setTimeout(() => {
+            pending.delete(id);
+            reject(new Error('The plugin did not answer. Try to disable and enable it again.'));
+          }, timeoutMs);
+          pending.set(id, { resolve, reject, timer });
+          window.parent.postMessage({ type: 'NOTION_SYNC_REQUEST', id, action, payload }, '*');
         });
+      }
+
+      // --- DOM helpers ---
+
+      function el(tag, props = {}, ...children) {
+        const node = document.createElement(tag);
+        Object.assign(node, props);
+        node.append(...children);
+        return node;
+      }
+
+      /** options: [{ value, label }]. A saved value that is no longer offered stays visible. */
+      function select(placeholder, options, value, onChange) {
+        const node = el('select', { className: 'wide' }, el('option', { value: '', textContent: placeholder }));
+        for (const option of options) node.append(el('option', { value: option.value, textContent: option.label }));
+        if (value && !options.some((o) => o.value === value)) {
+          node.append(el('option', { value, textContent: `${value} (not available)` }));
+        }
+        node.value = value || '';
+        node.addEventListener('change', () => onChange(node.value));
+        return node;
+      }
+
+      function checkbox(text, checked, onChange) {
+        const box = el('input', { type: 'checkbox', checked });
+        box.addEventListener('change', () => onChange(box.checked));
+        return el('label', { className: 'check' }, box, text);
+      }
+
+      const caption = (text) => el('label', { className: 'caption', textContent: text });
+      const toOptions = (names) => names.map((name) => ({ value: name, label: name }));
+
+      // --- Mappings ---
+
+      function newMapping() {
+        return {
+          notionDbId: '', spProjectId: '', statusProperty: '', statusPropertyType: '', importStatuses: [],
+          completeStatus: '', deleteStatus: '', notesMapping: '', pushNewTasks: false, pushExisting: false,
+          pushSince: 0, defaultPushStatus: '', pushNotesMapping: '',
+        };
+      }
+
+      function renderStatusSettings(mapping, db, card) {
+        const property = db.properties.find((p) => p.name === mapping.statusProperty);
+        if (!property) return;
+        const { options } = property;
+
+        card.append(caption('Import Statuses (Select multiple):'));
+        const list = el('div', { className: 'status-list' });
+        const removedStatuses = mapping.importStatuses.filter((s) => s !== EMPTY_STATUS && !options.includes(s));
+        for (const status of [EMPTY_STATUS, ...options, ...removedStatuses]) {
+          if (status === mapping.completeStatus || status === mapping.deleteStatus) continue;
+          let label = status === EMPTY_STATUS ? '[Blank / Empty]' : status;
+          if (removedStatuses.includes(status)) label += ' (not available)';
+          list.append(checkbox(label, mapping.importStatuses.includes(status), (isChecked) => {
+            mapping.importStatuses = mapping.importStatuses.filter((s) => s !== status);
+            if (isChecked) mapping.importStatuses.push(status);
+          }));
+        }
+        card.append(list);
+
+        card.append(
+          caption('Complete Status (Set when done in SP):'),
+          select('-- Select Complete Status --', toOptions(options), mapping.completeStatus, (value) => {
+            mapping.completeStatus = value;
+            mapping.importStatuses = mapping.importStatuses.filter((s) => s !== value);
+            renderMappings();
+          }),
+          caption('Delete Status (Delete task in SP if set to this in Notion):'),
+          select('-- None --', toOptions(options), mapping.deleteStatus, (value) => {
+            mapping.deleteStatus = value;
+            mapping.importStatuses = mapping.importStatuses.filter((s) => s !== value);
+            renderMappings();
+          }),
+          caption('Task Notes Mapping (Optional):'),
+          select(
+            '-- None (Just add Notion link) --',
+            [
+              { value: PAGE_BODY, label: '[Page Body] (Warning: Slower sync)' },
+              ...db.properties.map((p) => ({ value: p.name, label: `${p.name} (${p.type})` })),
+            ],
+            mapping.notesMapping,
+            (value) => { mapping.notesMapping = value; },
+          ),
+        );
+        renderPushSettings(mapping, db, options, card);
+      }
+
+      function renderPushSettings(mapping, db, statusOptions, card) {
+        const box = el('div', { className: 'push' });
+        box.append(checkbox('Push new SP tasks to Notion', mapping.pushNewTasks, (isChecked) => {
+          mapping.pushNewTasks = isChecked;
+          mapping.pushExisting = false;
+          mapping.pushSince = isChecked ? Date.now() : 0;
+          renderMappings();
+        }));
+        if (mapping.pushNewTasks) {
+          const pushStatuses = statusOptions.filter((s) => s !== mapping.completeStatus && s !== mapping.deleteStatus);
+          box.append(
+            checkbox('Also push all open tasks that already exist in this project', mapping.pushExisting, (isChecked) => {
+              mapping.pushExisting = isChecked;
+            }),
+            caption('Default Notion Status:'),
+            select('-- Select Default Status --', toOptions(pushStatuses), mapping.defaultPushStatus, (value) => {
+              mapping.defaultPushStatus = value;
+            }),
+            caption('Push Notes Mapping (Optional):'),
+            select(
+              '-- None --',
+              [
+                { value: PAGE_BODY, label: '[Page Body]' },
+                ...toOptions(db.properties.filter((p) => p.type === 'rich_text').map((p) => p.name)),
+              ],
+              mapping.pushNotesMapping,
+              (value) => { mapping.pushNotesMapping = value; },
+            ),
+          );
+        }
+        card.append(box);
+      }
+
+      function renderMapping(mapping) {
+        const card = el('div', { className: 'mapping' });
+        const db = databases.find((d) => d.id === mapping.notionDbId);
+
+        card.append(
+          select(
+            '-- Select Notion Database --',
+            databases.map((d) => ({ value: d.id, label: d.title })),
+            mapping.notionDbId,
+            (value) => {
+              Object.assign(mapping, newMapping(), { notionDbId: value, spProjectId: mapping.spProjectId });
+              renderMappings();
+            },
+          ),
+          select(
+            '-- Select SP Project --',
+            projects.map((p) => ({ value: p.id, label: p.title })),
+            mapping.spProjectId,
+            (value) => { mapping.spProjectId = value; },
+          ),
+        );
+
+        if (db) {
+          const candidates = db.properties.filter((p) => p.type === 'status' || p.type === 'select');
+          card.append(select(
+            '-- Select Status Property --',
+            candidates.map((p) => ({ value: p.name, label: `${p.name} (${p.type})` })),
+            mapping.statusProperty,
+            (value) => {
+              const property = candidates.find((p) => p.name === value);
+              Object.assign(mapping, {
+                statusProperty: value, statusPropertyType: property ? property.type : '',
+                importStatuses: [], completeStatus: '', deleteStatus: '', defaultPushStatus: '',
+              });
+              renderMappings();
+            },
+          ));
+          renderStatusSettings(mapping, db, card);
+        }
+
+        const removeBtn = el('button', { className: 'remove-btn', textContent: 'Remove Mapping' });
+        removeBtn.addEventListener('click', () => {
+          config.mappings = config.mappings.filter((m) => m !== mapping);
+          renderMappings();
+        });
+        card.append(removeBtn);
+        return card;
+      }
+
+      function renderMappings() {
+        byId('mappingsContainer').replaceChildren(...config.mappings.map(renderMapping));
+      }
+
+      function findIncompleteMapping() {
+        const index = config.mappings.findIndex(
+          (m) => !m.notionDbId || !m.spProjectId || !m.statusProperty || !m.importStatuses.length || !m.completeStatus ||
+            (m.pushNewTasks && !m.defaultPushStatus),
+        );
+        return index === -1 ? null : index + 1;
+      }
+
+      // --- Actions ---
+
+      function showToken() {
+        byId('notionToken').value = '';
+        byId('notionToken').placeholder = hasToken ? 'A token is saved. Enter a new one to replace it.' : 'ntn_... or secret_...';
+        byId('removeTokenBtn').hidden = !hasToken;
+      }
+
+      async function loadDatabases() {
+        if (!hasToken) {
+          databases = [];
+          byId('authStatus').textContent = 'Status: Not Authenticated';
+          return;
+        }
+        byId('authStatus').textContent = 'Status: Connecting...';
+        try {
+          databases = await request('listDatabases');
+          byId('authStatus').textContent = `Status: Connected ✔️ (${databases.length} databases shared)`;
+        } catch (e) {
+          byId('authStatus').textContent = `Status: Could not load databases - ${e.message}`;
+        }
       }
 
       async function saveConfig() {
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
-        } catch(e) { logDebug('localStorage set error: ' + e); }
-        try {
-          window.parent.postMessage({ type: 'NOTION_SAVE_CONFIG', config: config }, '*');
-        } catch (e) {
-          logDebug('postMessage save error: ' + e);
-        }
+        config.syncFrequency = Number(byId('syncFrequency').value) || 1;
+        config = (await request('saveConfig', config)).config;
+        byId('syncFrequency').value = config.syncFrequency;
       }
 
-      async function refreshSPProjects() {
-        return new Promise((resolve) => {
-          let resolved = false;
-          const listener = (event) => {
-            if (event.data && event.data.type === 'NOTION_CONFIG_DATA') {
-              if (resolved) return;
-              resolved = true;
-              window.removeEventListener('message', listener);
-              if (event.data.spProjects) {
-                spProjects = event.data.spProjects;
-              }
-              resolve();
-            }
-          };
-          window.addEventListener('message', listener);
+      /** Disables the button while the action runs and shows errors in the given status line. */
+      function onClick(buttonId, statusId, action) {
+        const button = byId(buttonId);
+        button.addEventListener('click', async () => {
+          button.disabled = true;
           try {
-            window.parent.postMessage({ type: 'NOTION_GET_CONFIG' }, '*');
-          } catch(e) { resolve(); }
-          setTimeout(() => { 
-            if (!resolved) { 
-              resolved = true; 
-              window.removeEventListener('message', listener); 
-              resolve(); 
-            } 
-          }, 1000);
+            await action();
+          } catch (e) {
+            byId(statusId).textContent = e.message;
+          } finally {
+            button.disabled = false;
+          }
         });
       }
 
-      async function init() {
-        // Add Download Log Button dynamically first so it's always available
-        const logContainer = document.createElement('div');
-        logContainer.style.marginTop = '15px';
-        
-        const logBtn = document.createElement('button');
-        logBtn.textContent = 'View Debug Log';
-        logBtn.className = 'button';
-        logBtn.style.backgroundColor = '#ff4081';
-        
-        const logOutput = document.createElement('pre');
-        logOutput.style.display = 'none';
-        logOutput.style.fontSize = '10px';
-        logOutput.style.maxHeight = '200px';
-        logOutput.style.overflowY = 'auto';
-        logOutput.style.background = 'rgba(0,0,0,0.1)';
-        logOutput.style.padding = '8px';
-        logOutput.style.marginTop = '8px';
-        
-        logBtn.onclick = () => {
-          logOutput.textContent = debugLogs.join('\n');
-          logOutput.style.display = logOutput.style.display === 'none' ? 'block' : 'none';
-        };
-        
-        logContainer.appendChild(logBtn);
-        logContainer.appendChild(logOutput);
-        document.body.appendChild(logContainer);
+      onClick('saveAuthBtn', 'authStatus', async () => {
+        const token = byId('notionToken').value.trim();
+        if (token) hasToken = (await request('setToken', token)).hasToken;
+        showToken();
+        await loadDatabases();
+        renderMappings();
+      });
 
-        logDebug('UI Initializing');
-        
+      onClick('removeTokenBtn', 'authStatus', async () => {
+        hasToken = (await request('setToken', '')).hasToken;
+        showToken();
+        await loadDatabases();
+        renderMappings();
+      });
+
+      onClick('addMappingBtn', 'mappingStatus', async () => {
+        projects = (await request('getConfig')).projects;
+        await loadDatabases();
+        config.mappings.push(newMapping());
+        renderMappings();
+      });
+
+      onClick('saveMappingsBtn', 'mappingStatus', async () => {
+        const incomplete = findIncompleteMapping();
+        if (incomplete) {
+          byId('mappingStatus').textContent =
+            `Not saved: mapping ${incomplete} needs a database, project, status property, import status and complete status` +
+            ' (and a default status if push is on).';
+          return;
+        }
+        await saveConfig();
+        renderMappings();
+        byId('mappingStatus').textContent = 'Saved.';
+      });
+
+      byId('syncFrequency').addEventListener('change', async () => {
+        // Saves the frequency only, without unfinished changes to the mappings.
         try {
-          config = await loadConfig();
-          
-          document.getElementById('notionToken').value = config.notionToken || '';
-          document.getElementById('syncFrequency').value = config.syncFrequency || 1;
-          
-          if (config.notionToken) {
-            document.getElementById('authStatus').textContent = 'Status: Authenticated \u2714\uFE0F';
-            await fetchNotionDatabases();
-            renderMappings();
-          } else {
-            document.getElementById('authStatus').textContent = 'Status: Not Authenticated';
-          }
-          
-          logDebug(`Loaded ${spProjects.length} SP projects from host`);
-          // Redraw mappings in case spProjects just loaded
-          if (config.accessToken) renderMappings();
+          const saved = (await request('getConfig')).config;
+          saved.syncFrequency = Number(byId('syncFrequency').value) || 1;
+          config.syncFrequency = (await request('saveConfig', saved)).config.syncFrequency;
+          byId('syncFrequency').value = config.syncFrequency;
         } catch (e) {
-          logDebug('Init error: ' + e);
+          byId('syncStatusText').textContent = e.message;
         }
+      });
 
-        // Attach all Event Listeners
+      onClick('syncNowBtn', 'syncStatusText', async () => {
+        byId('syncStatusText').textContent = 'Syncing...';
+        byId('syncStatusText').textContent = await request('syncNow', undefined, 0);
+      });
+
+      onClick('logBtn', 'syncStatusText', async () => {
+        const output = byId('logOutput');
+        if (output.hidden) output.textContent = (await request('getLog')) || 'Nothing logged yet.';
+        output.hidden = !output.hidden;
+      });
+
+      (async () => {
         try {
-          document.getElementById('saveAuthBtn').addEventListener('click', async () => {
-            logDebug('Saving auth credentials...');
-            config.notionToken = document.getElementById('notionToken').value.trim();
-            config.syncFrequency = parseInt(document.getElementById('syncFrequency').value) || 1;
-            
-            await saveConfig();
-            if (PluginAPI && PluginAPI.showSnack) PluginAPI.showSnack({ msg: 'Credentials saved!', type: 'SUCCESS' });
-            
-            if (config.notionToken) {
-              document.getElementById('authStatus').textContent = 'Status: Authenticated \u2714\uFE0F';
-              await fetchNotionDatabases();
-              renderMappings();
-            }
-          });
-
-          document.getElementById('syncNowBtn').addEventListener('click', async () => {
-            logDebug('Manual Sync requested');
-            document.getElementById('syncStatusText').textContent = 'Syncing...';
-            if (PluginAPI && PluginAPI.showSnack) PluginAPI.showSnack({ msg: 'Manual Sync triggered (see background process)', type: 'INFO' });
-            config.lastManualSyncRequest = Date.now();
-            await saveConfig();
-          });
-
-          document.getElementById('addMappingBtn').addEventListener('click', async () => {
-            const btn = document.getElementById('addMappingBtn');
-            const originalText = btn.textContent;
-            btn.textContent = 'Refreshing databases & projects...';
-            btn.disabled = true;
-            try {
-              if (config.notionToken) {
-                await fetchNotionDatabases();
-              }
-              await refreshSPProjects();
-            } catch (e) {
-              logDebug('Refresh error: ' + e.message);
-            }
-            btn.textContent = originalText;
-            btn.disabled = false;
-
-            if (!config.mappings) config.mappings = [];
-            config.mappings.push({ notionDbId: '', spProjectId: '', statusProperty: 'Status', importStatuses: ['Not started'], completeStatus: 'Done', deleteStatus: '', notesMapping: '', pushNewTasks: false, defaultPushStatus: '', pushNotesMapping: '' });
-            renderMappings();
-          });
-
-          document.getElementById('saveMappingsBtn').addEventListener('click', async () => {
-            if (!config.mappings) config.mappings = [];
-            config.mappings = config.mappings.filter(m => m.notionDbId && m.spProjectId);
-            await saveConfig();
-            if (PluginAPI && PluginAPI.showSnack) PluginAPI.showSnack({ msg: 'Mappings saved!', type: 'SUCCESS' });
-            logDebug('Mappings saved: ' + JSON.stringify(config.mappings));
-          });
-        } catch(e) {
-          logDebug('Event Listener attachment error: ' + e);
-        }
-      }
-
-      async function fetchNotionDatabases() {
-        logDebug('Fetching Notion Databases...');
-        try {
-          const res = await fetch('https://api.notion.com/v1/search', {
-            method: 'POST',
-            headers: { 
-              'Authorization': `Bearer ${config.notionToken}`,
-              'Notion-Version': '2022-06-28',
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ filter: { value: 'database', property: 'object' } })
-          });
-          logDebug(`Response Status: ${res.status}`);
-          const text = await res.text();
-          logDebug(`Response Body: ${text.substring(0, 150)}...`);
-          
-          let data;
-          try {
-            data = JSON.parse(text);
-          } catch(e) {
-            throw new Error(`Failed to parse JSON. Body: ${text.substring(0, 50)}`);
-          }
-
-          if (data && data.results) {
-            notionDatabases = data.results;
-            logDebug(`Fetched ${notionDatabases.length} Notion databases`);
-          } else {
-            throw new Error(data.message || data.error || 'Failed to fetch databases');
-          }
+          const state = await request('getConfig', undefined, 10000);
+          ({ config, hasToken, projects } = state);
+          byId('syncFrequency').value = config.syncFrequency;
+          showToken();
+          await loadDatabases();
+          renderMappings();
         } catch (e) {
-          logDebug('Fetch Notion DB error: ' + e.message);
-          document.getElementById('authStatus').textContent = 'Status: Error fetching databases - ' + e.message + ' (Check Debug Log)';
+          byId('authStatus').textContent = e.message;
         }
-      }
-
-
-
-      function renderMappings() {
-        const container = document.getElementById('mappingsContainer');
-        container.innerHTML = '';
-        
-        if (!config.mappings) config.mappings = [];
-        
-        // Migrate old importStatus string to importStatuses array
-        config.mappings.forEach(m => {
-          if (m.importStatus && (!m.importStatuses || m.importStatuses.length === 0)) {
-            m.importStatuses = [m.importStatus];
-          }
-        });
-        
-        config.mappings.forEach((mapping, index) => {
-          const card = document.createElement('div');
-          card.style.border = '1px solid var(--divider-color)';
-          card.style.padding = 'var(--s2)';
-          card.style.marginBottom = 'var(--s2)';
-          card.style.borderRadius = '4px';
-          
-          const getTitle = (db) => db.title && db.title.length ? db.title.map(t => t.plain_text).join('') : (db.id || 'Untitled');
-
-          const dbSelect = document.createElement('select');
-          dbSelect.style.width = '100%';
-          dbSelect.style.marginBottom = '8px';
-          dbSelect.innerHTML = `<option value="">-- Select Notion Database --</option>` + 
-            notionDatabases.map(db => `<option value="${db.id}" ${mapping.notionDbId === db.id ? 'selected' : ''}>${getTitle(db)}</option>`).join('');
-          dbSelect.onchange = (e) => { 
-            config.mappings[index].notionDbId = e.target.value;
-            config.mappings[index].statusProperty = '';
-            config.mappings[index].statusPropertyType = '';
-            config.mappings[index].importStatuses = []; 
-            config.mappings[index].completeStatus = '';
-            config.mappings[index].notesMapping = '';
-            renderMappings();
-          };
-          
-          const spSelect = document.createElement('select');
-          spSelect.style.width = '100%';
-          spSelect.style.marginBottom = '8px';
-          spSelect.innerHTML = `<option value="">-- Select SP Project --</option>` + 
-            spProjects.map(p => `<option value="${p.id}" ${mapping.spProjectId === p.id ? 'selected' : ''}>${p.title}</option>`).join('');
-          spSelect.onchange = (e) => { config.mappings[index].spProjectId = e.target.value; };
-
-          card.appendChild(dbSelect);
-          card.appendChild(spSelect);
-
-          const selectedDb = notionDatabases.find(db => db.id === mapping.notionDbId);
-          if (selectedDb && selectedDb.properties) {
-            const validProps = Object.keys(selectedDb.properties).filter(key => {
-              const type = selectedDb.properties[key].type;
-              return type === 'status' || type === 'select';
-            });
-
-            const statusPropSelect = document.createElement('select');
-            statusPropSelect.style.width = '100%';
-            statusPropSelect.style.marginBottom = '8px';
-            statusPropSelect.innerHTML = `<option value="">-- Select Status Property --</option>` + 
-              validProps.map(prop => `<option value="${prop}" ${mapping.statusProperty === prop ? 'selected' : ''}>${prop} (${selectedDb.properties[prop].type})</option>`).join('');
-            statusPropSelect.onchange = (e) => { 
-              config.mappings[index].statusProperty = e.target.value; 
-              config.mappings[index].statusPropertyType = e.target.value ? selectedDb.properties[e.target.value].type : '';
-              config.mappings[index].importStatuses = []; 
-              config.mappings[index].completeStatus = '';
-              renderMappings();
-            };
-            card.appendChild(statusPropSelect);
-
-            if (mapping.statusProperty && selectedDb.properties[mapping.statusProperty]) {
-              const propConfig = selectedDb.properties[mapping.statusProperty];
-              const options = propConfig[propConfig.type]?.options || [];
-
-              const importLabel = document.createElement('label');
-              importLabel.textContent = 'Import Statuses (Select multiple):';
-              importLabel.style.fontSize = '0.85em';
-              card.appendChild(importLabel);
-
-              const importContainer = document.createElement('div');
-              importContainer.style.marginBottom = '8px';
-              importContainer.style.maxHeight = '150px';
-              importContainer.style.overflowY = 'auto';
-              importContainer.style.border = '1px solid var(--divider-color)';
-              importContainer.style.padding = '4px';
-              importContainer.style.borderRadius = '4px';
-              
-              if (!mapping.importStatuses) mapping.importStatuses = [];
-
-              // Add a Blank/Empty option first
-              const emptyLabel = document.createElement('label');
-              emptyLabel.style.display = 'block';
-              emptyLabel.style.fontWeight = 'normal';
-              emptyLabel.style.marginBottom = '4px';
-              emptyLabel.style.cursor = 'pointer';
-              
-              const emptyCb = document.createElement('input');
-              emptyCb.type = 'checkbox';
-              emptyCb.value = '__EMPTY__';
-              emptyCb.checked = mapping.importStatuses.includes('__EMPTY__');
-              emptyCb.style.marginRight = '8px';
-              emptyCb.onchange = (e) => {
-                if (e.target.checked) {
-                  if (!config.mappings[index].importStatuses.includes('__EMPTY__')) {
-                    config.mappings[index].importStatuses.push('__EMPTY__');
-                  }
-                } else {
-                  config.mappings[index].importStatuses = config.mappings[index].importStatuses.filter(s => s !== '__EMPTY__');
-                }
-              };
-              
-              emptyLabel.appendChild(emptyCb);
-              emptyLabel.appendChild(document.createTextNode('[Blank / Empty]'));
-              importContainer.appendChild(emptyLabel);
-
-              options.forEach(opt => {
-                const label = document.createElement('label');
-                label.style.display = 'block';
-                label.style.fontWeight = 'normal';
-                label.style.marginBottom = '4px';
-                label.style.cursor = 'pointer';
-                
-                const cb = document.createElement('input');
-                cb.type = 'checkbox';
-                cb.value = opt.name;
-                cb.checked = mapping.importStatuses.includes(opt.name);
-                cb.style.marginRight = '8px';
-                cb.onchange = (e) => {
-                  if (e.target.checked) {
-                    if (!config.mappings[index].importStatuses.includes(opt.name)) {
-                      config.mappings[index].importStatuses.push(opt.name);
-                    }
-                  } else {
-                    config.mappings[index].importStatuses = config.mappings[index].importStatuses.filter(s => s !== opt.name);
-                  }
-                };
-                
-                label.appendChild(cb);
-                label.appendChild(document.createTextNode(opt.name));
-                importContainer.appendChild(label);
-              });
-              card.appendChild(importContainer);
-
-              const completeLabel = document.createElement('label');
-              completeLabel.textContent = 'Complete Status (Set when done in SP):';
-              completeLabel.style.fontSize = '0.85em';
-              card.appendChild(completeLabel);
-
-              const completeSelect = document.createElement('select');
-              completeSelect.style.width = '100%';
-              completeSelect.style.marginBottom = '8px';
-              completeSelect.innerHTML = `<option value="">-- Select Complete Status --</option>` + 
-                options.map(opt => `<option value="${opt.name}" ${mapping.completeStatus === opt.name ? 'selected' : ''}>${opt.name}</option>`).join('');
-              completeSelect.onchange = (e) => { config.mappings[index].completeStatus = e.target.value; };
-              card.appendChild(completeSelect);
-
-              const deleteLabel = document.createElement('label');
-              deleteLabel.textContent = 'Delete Status (Delete task in SP if set to this in Notion):';
-              deleteLabel.style.fontSize = '0.85em';
-              card.appendChild(deleteLabel);
-
-              const deleteSelect = document.createElement('select');
-              deleteSelect.style.width = '100%';
-              deleteSelect.style.marginBottom = '8px';
-              deleteSelect.innerHTML = `<option value="">-- None --</option>` + 
-                options.map(opt => `<option value="${opt.name}" ${mapping.deleteStatus === opt.name ? 'selected' : ''}>${opt.name}</option>`).join('');
-              deleteSelect.onchange = (e) => { config.mappings[index].deleteStatus = e.target.value; };
-              card.appendChild(deleteSelect);
-              
-              const notesPropSelect = document.createElement('select');
-              notesPropSelect.style.width = '100%';
-              notesPropSelect.style.marginBottom = '8px';
-              const allProps = Object.keys(selectedDb.properties).sort();
-              notesPropSelect.innerHTML = `<option value="">-- None (Just add Notion link) --</option>` +
-                `<option value="__PAGE_BODY__" ${mapping.notesMapping === '__PAGE_BODY__' ? 'selected' : ''}>[Page Body] (Warning: Slower sync)</option>` +
-                allProps.map(prop => `<option value="${prop}" ${mapping.notesMapping === prop ? 'selected' : ''}>${prop} (${selectedDb.properties[prop].type})</option>`).join('');
-              
-              notesPropSelect.onchange = (e) => { 
-                config.mappings[index].notesMapping = e.target.value; 
-                renderMappings();
-              };
-              
-              const notesPropContainer = document.createElement('div');
-              notesPropContainer.style.marginBottom = '8px';
-              notesPropContainer.innerHTML = `<label style="display:block; margin-bottom:4px; font-size:0.85em;">Task Notes Mapping (Optional):</label>`;
-              notesPropContainer.appendChild(notesPropSelect);
-              card.appendChild(notesPropContainer);
-
-              // Push new SP tasks logic
-              const pushContainer = document.createElement('div');
-              pushContainer.style.marginTop = '12px';
-              pushContainer.style.marginBottom = '8px';
-              pushContainer.style.padding = '8px';
-              pushContainer.style.background = 'rgba(0,0,0,0.03)';
-              pushContainer.style.borderRadius = '4px';
-              
-              const pushLabel = document.createElement('label');
-              pushLabel.style.display = 'flex';
-              pushLabel.style.alignItems = 'center';
-              pushLabel.style.cursor = 'pointer';
-              pushLabel.style.marginBottom = mapping.pushNewTasks ? '8px' : '0';
-              pushLabel.style.fontWeight = '500';
-              
-              const pushCb = document.createElement('input');
-              pushCb.type = 'checkbox';
-              pushCb.checked = !!mapping.pushNewTasks;
-              pushCb.style.marginRight = '8px';
-              pushCb.onchange = (e) => {
-                config.mappings[index].pushNewTasks = e.target.checked;
-                renderMappings();
-              };
-              
-              pushLabel.appendChild(pushCb);
-              pushLabel.appendChild(document.createTextNode('Push new SP tasks to Notion'));
-              pushContainer.appendChild(pushLabel);
-              
-              if (mapping.pushNewTasks) {
-                const pushStatusLabel = document.createElement('label');
-                pushStatusLabel.textContent = 'Default Notion Status:';
-                pushStatusLabel.style.fontSize = '0.85em';
-                pushContainer.appendChild(pushStatusLabel);
-                
-                const pushStatusSelect = document.createElement('select');
-                pushStatusSelect.style.width = '100%';
-                pushStatusSelect.innerHTML = `<option value="">-- Select Default Status --</option>` + 
-                  options.map(opt => `<option value="${opt.name}" ${mapping.defaultPushStatus === opt.name ? 'selected' : ''}>${opt.name}</option>`).join('');
-                pushStatusSelect.onchange = (e) => { config.mappings[index].defaultPushStatus = e.target.value; };
-                pushContainer.appendChild(pushStatusSelect);
-                
-                const pushNotesLabel = document.createElement('label');
-                pushNotesLabel.textContent = 'Push Notes Mapping (Optional):';
-                pushNotesLabel.style.fontSize = '0.85em';
-                pushNotesLabel.style.marginTop = '8px';
-                pushContainer.appendChild(pushNotesLabel);
-                
-                const pushNotesSelect = document.createElement('select');
-                pushNotesSelect.style.width = '100%';
-                pushNotesSelect.innerHTML = `<option value="">-- None --</option>` +
-                  `<option value="__PAGE_BODY__" ${mapping.pushNotesMapping === '__PAGE_BODY__' ? 'selected' : ''}>[Page Body]</option>` +
-                  allProps.map(prop => `<option value="${prop}" ${mapping.pushNotesMapping === prop ? 'selected' : ''}>${prop} (${selectedDb.properties[prop].type})</option>`).join('');
-                pushNotesSelect.onchange = (e) => { config.mappings[index].pushNotesMapping = e.target.value; };
-                pushContainer.appendChild(pushNotesSelect);
-              }
-              card.appendChild(pushContainer);
-            }
-          }
-          
-          const removeBtn = document.createElement('button');
-          removeBtn.className = 'remove-btn';
-          removeBtn.innerHTML = 'Remove Mapping';
-          removeBtn.style.marginTop = '8px';
-          removeBtn.onclick = () => {
-            config.mappings.splice(index, 1);
-            renderMappings();
-          };
-          card.appendChild(removeBtn);
-          
-          container.appendChild(card);
-        });
-      }
-
-      init();
+      })();
     </script>
   </body>
 </html>

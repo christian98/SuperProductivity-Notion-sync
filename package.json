@@ -1,0 +1,10 @@
+{
+  "name": "super-productivity-notion-two-way-sync",
+  "version": "1.3.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "test": "node --test",
+    "build": "rm -f SuperProductivity-Notion-sync.zip && zip SuperProductivity-Notion-sync.zip manifest.json index.html plugin.js"
+  }
+}
