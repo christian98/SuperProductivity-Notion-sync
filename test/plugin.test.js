@@ -464,6 +464,27 @@ test('the panel API never returns the token and drops unknown config fields', as
   assert.ok(!JSON.stringify([await uiActions.getConfig(), w.storage]).includes('secret-value'));
 });
 
+test('the token of the original plugin is moved out of local storage', async () => {
+  const legacy = () => ({ notion_sync_config: JSON.stringify({ notionToken: 'old-secret', syncFrequency: 2 }) });
+  const moved = await setup({ secrets: {}, storage: legacy() });
+  assert.equal(moved.secrets.notionToken, 'old-secret', 'used if no token is saved yet');
+  assert.equal((await moved.sync.uiActions.getConfig()).hasToken, true);
+  assert.deepEqual(JSON.parse(moved.storage.notion_sync_config), { syncFrequency: 2 });
+  const kept = await setup({ storage: legacy() });
+  assert.equal(kept.secrets.notionToken, 'test', 'a saved token is kept');
+  assert.ok(!kept.storage.notion_sync_config.includes('old-secret'));
+});
+
+test('saving the frequency never undoes mappings saved at the same time', async () => {
+  const w = await setup();
+  const { uiActions } = w.sync;
+  await uiActions.saveConfig({ syncFrequency: 1, mappings: [mapping({ importStatuses: ['To Do', 'Later'] })] });
+  assert.deepEqual(await uiActions.saveFrequency(5), { syncFrequency: 5 });
+  const saved = JSON.parse(w.storage[plugin.CONFIG_KEY]);
+  assert.equal(saved.syncFrequency, 5);
+  assert.deepEqual(saved.mappings.map((m) => m.importStatuses), [['To Do', 'Later']]);
+});
+
 test('the panel can only call the listed actions', async () => {
   const handle = plugin.createMessageHandler({ getConfig: async () => 'config' }, Promise.resolve());
   assert.equal(await handle({ action: 'getConfig' }), 'config');

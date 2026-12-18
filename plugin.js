@@ -7,6 +7,7 @@
 // =========================================================================
 
 const CONFIG_KEY = 'notion_two_way_sync_config';
+const LEGACY_CONFIG_KEY = 'notion_sync_config'; // the original plugin (v1.2.0) kept its token in here
 const TOKEN_SECRET_KEY = 'notionToken';
 const LINKS_DATA_KEY = 'links';
 
@@ -258,7 +259,31 @@ function createNotionSync({ api, storage, sleep, now }) {
   async function init() {
     config = loadConfig();
     token = await api.getSecret(TOKEN_SECRET_KEY);
+    await moveLegacyToken();
     await loadLinks();
+  }
+
+  /** The original plugin kept the token in plain text in local storage, where every plugin can read it. */
+  async function moveLegacyToken() {
+    let legacy = null;
+    try {
+      legacy = JSON.parse(storage.getItem(LEGACY_CONFIG_KEY));
+    } catch (e) {
+      return;
+    }
+    if (!legacy || typeof legacy !== 'object' || !('notionToken' in legacy)) return;
+    const legacyToken = typeof legacy.notionToken === 'string' ? legacy.notionToken.trim() : '';
+    try {
+      if (!token && legacyToken) {
+        await api.setSecret(TOKEN_SECRET_KEY, legacyToken);
+        token = legacyToken;
+      }
+      delete legacy.notionToken;
+      storage.setItem(LEGACY_CONFIG_KEY, JSON.stringify(legacy));
+      log('Removed the token of the original Notion Sync plugin from local storage');
+    } catch (e) {
+      log(`Could not remove the token of the original plugin from local storage: ${e.message}`);
+    }
   }
 
   async function loadLinks() {
@@ -874,6 +899,12 @@ function createNotionSync({ api, storage, sleep, now }) {
       config = cleanConfig(newConfig);
       storage.setItem(CONFIG_KEY, JSON.stringify(config));
       return { config };
+    },
+    // Only the frequency, so it can never undo mappings that the panel saves at the same time.
+    saveFrequency: async (minutes) => {
+      config = cleanConfig({ ...config, syncFrequency: minutes });
+      storage.setItem(CONFIG_KEY, JSON.stringify(config));
+      return { syncFrequency: config.syncFrequency };
     },
     setToken: async (newToken) => {
       const value = typeof newToken === 'string' ? newToken.trim() : '';
