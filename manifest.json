@@ -1,14 +1,38 @@
 {
-  "id": "notion-sync",
-  "name": "Notion Sync",
-  "version": "1.2.0",
+  "id": "notion-two-way-sync",
+  "name": "Notion Two-Way Sync",
+  "version": "1.3.0",
   "description": "Syncs your Super Productivity projects with Notion databases.",
+  "author": "christian98, based on a plugin by punchkicker",
   "manifestVersion": 1,
-  "minSupVersion": "14.0.0",
+  "minSupVersion": "20.0.0",
+  "icon": "icon.svg",
   "iFrame": true,
   "sidePanel": true,
-  "permissions": ["http", "getTasks", "updateTask", "addTask", "deleteTask"],
   "hooks": ["taskComplete"],
-  "allowedHosts": ["api.notion.com", "corsproxy.io"],
-  "icon": "table_chart"
+  "permissions": [
+    "http",
+    "getTasks",
+    "getArchivedTasks",
+    "addTask",
+    "updateTask",
+    "deleteTask",
+    "getAllProjects",
+    "setSecret",
+    "getSecret",
+    "deleteSecret",
+    "persistDataSynced",
+    "loadSyncedData",
+    "showSnack"
+  ],
+  "allowedHosts": ["api.notion.com"],
+  "dataSharing": [
+    {
+      "recipient": "Notion",
+      "hosts": ["api.notion.com"],
+      "data": ["credentials", "taskStatus"],
+      "optionalData": ["taskTitles", "taskNotes"],
+      "privacyPolicyUrl": "https://www.notion.com/help/privacy"
+    }
+  ]
 }

@@ -1,0 +1,58 @@
+# Publishes a release when a tag like v1.3.0 is pushed. The tag must match the
+# version in manifest.json. The release notes contain the SHA-256 that a listing
+# in Super Productivity's community-plugins.json needs.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check that the tag matches the manifest version
+        run: |
+          VERSION=$(node -p "require('./manifest.json').version")
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $VERSION in manifest.json"
+            exit 1
+          fi
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ZIP=notion-two-way-sync.zip
+          SHA=$(sha256sum "$ZIP" | cut -d ' ' -f 1)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ZIP" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ZIP" --verify-tag --generate-notes \
+              --title "$GITHUB_REF_NAME" \
+              --notes "**Install:** download \`$ZIP\` (do not unzip it), then open Super Productivity → Settings → Plugins → Community → Install from file.
+
+          SHA-256: \`$SHA\`"
+          fi
+          echo "SHA-256 of $ZIP: \`$SHA\`" >> "$GITHUB_STEP_SUMMARY"

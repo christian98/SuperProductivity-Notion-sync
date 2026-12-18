@@ -1,0 +1,9 @@
+{
+  "name": "super-productivity-notion-two-way-sync",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "test": "node --test",
+    "build": "sh scripts/build.sh"
+  }
+}

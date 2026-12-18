@@ -1,545 +1,935 @@
 // =========================================================================
-// NOTION SYNC PLUGIN (Side Panel Edition)
+// NOTION TWO-WAY SYNC - background part
+//
+// Runs inside the Super Productivity window. Owns the Notion token, all
+// Notion requests and the sync. The side panel (index.html) only talks to it
+// through PluginAPI.onMessage, see createMessageHandler.
 // =========================================================================
 
-let config = {};
+const CONFIG_KEY = 'notion_two_way_sync_config';
+const TOKEN_SECRET_KEY = 'notionToken';
+const LINKS_DATA_KEY = 'links';
 
-// Load config safely from host storage
-function loadConfigSync() {
-  try {
-    const stored = localStorage.getItem('notion_sync_config');
-    return stored ? JSON.parse(stored) : {};
-  } catch (e) {
-    return {};
+const NOTION_API = 'https://api.notion.com/v1';
+const NOTION_VERSION = '2022-06-28';
+const REQUEST_GAP_MS = 350; // Notion allows 180 requests per minute on most plans
+const REQUEST_TIMEOUT_MS = 30000;
+const MAX_RETRIES = 4; // waits 2, 4, 8 and 16 seconds
+const MAX_TEXT_LENGTH = 2000; // Notion limit per rich text item
+const MAX_RICH_TEXT_ITEMS = 100; // Notion limit per rich text array
+const MAX_PAGES_PER_LIST = 50;
+const MAX_BACKGROUND_CHECKS = 20; // per database and sync
+const UNAVAILABLE_CHECK_MS = 60 * 60 * 1000; // pages in the trash or no longer shared
+const LOST_PUSH_MARGIN_MS = 10 * 60 * 1000; // Notion rounds created_time to the minute, and clocks differ
+const MAX_LOG_LINES = 300;
+
+const EMPTY_STATUS = '__EMPTY__';
+const PAGE_BODY = '__PAGE_BODY__';
+const OFFLINE = 'Notion is not reachable';
+
+// --- IDs -----------------------------------------------------------------
+
+function normalizeId(id) {
+  const hex = String(id || '').replace(/-/g, '').toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(hex)) return String(id || '');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+function notionLink(page) {
+  return `[Open in Notion](${page.url})`;
+}
+
+// Fallback if the stored links are lost, e.g. after reinstalling the plugin.
+function pageIdFromNotes(notes) {
+  const link = /\[Open in Notion\]\((https:\/\/[^)\s?#]+)/.exec(notes || '');
+  const id = link && /([0-9a-f]{32})$/i.exec(link[1].replace(/-/g, ''));
+  return id ? normalizeId(id[1]) : null;
+}
+
+// --- Notion values ---------------------------------------------------------
+
+function plainText(richText) {
+  return (richText || []).map((t) => t.plain_text).join('');
+}
+
+function pageTitle(page) {
+  const prop = Object.values(page.properties || {}).find((p) => p.type === 'title');
+  return (prop && plainText(prop.title).trim()) || 'Untitled';
+}
+
+/** Status name, EMPTY_STATUS if blank, undefined if the property does not exist. */
+function readStatus(page, propertyName) {
+  const prop = (page.properties || {})[propertyName];
+  if (!prop || (prop.type !== 'status' && prop.type !== 'select')) return undefined;
+  return prop[prop.type] ? prop[prop.type].name : EMPTY_STATUS;
+}
+
+const isTrashed = (page) => !!(page.archived || page.in_trash);
+
+function statusValue(type, status) {
+  return { [type]: status === EMPTY_STATUS ? null : { name: status } };
+}
+
+function statusFilter(mapping) {
+  const type = mapping.statusPropertyType === 'select' ? 'select' : 'status';
+  return {
+    or: mapping.importStatuses.map((status) => ({
+      property: mapping.statusProperty,
+      [type]: status === EMPTY_STATUS ? { is_empty: true } : { equals: status },
+    })),
+  };
+}
+
+function propertyToText(prop) {
+  if (!prop) return '';
+  const value = prop[prop.type];
+  if (value === null || value === undefined) return '';
+  switch (prop.type) {
+    case 'title':
+    case 'rich_text':
+      return plainText(value);
+    case 'select':
+    case 'status':
+      return value.name;
+    case 'multi_select':
+      return value.map((v) => v.name).join(', ');
+    case 'date':
+      return value.end ? `${value.start} - ${value.end}` : value.start;
+    case 'checkbox':
+      return value ? 'Yes' : 'No';
+    case 'number':
+    case 'url':
+    case 'email':
+    case 'phone_number':
+      return String(value);
+    default:
+      return '';
   }
 }
 
-// Initial load
-config = loadConfigSync();
-
-let iframeSource = null;
-let iframeOrigin = '*';
-
-function sendLog(msg) {
-  if (iframeSource) {
-    try {
-      iframeSource.postMessage({ type: 'NOTION_HOST_LOG', message: msg }, iframeOrigin);
-    } catch(e) {}
+function blocksToMarkdown(blocks) {
+  let md = '';
+  for (const block of blocks) {
+    const content = block[block.type] || {};
+    const text = plainText(content.rich_text);
+    if (block.type === 'divider') md += '---\n\n';
+    else if (!text) continue;
+    else if (/^heading_\d$/.test(block.type)) md += `${'#'.repeat(Number(block.type.slice(-1)))} ${text}\n\n`;
+    else if (block.type === 'bulleted_list_item') md += `- ${text}\n`;
+    else if (block.type === 'numbered_list_item') md += `1. ${text}\n`;
+    else if (block.type === 'to_do') md += `- [${content.checked ? 'x' : ' '}] ${text}\n`;
+    else if (block.type === 'quote') md += `> ${text.replace(/\n/g, '\n> ')}\n\n`;
+    else if (block.type === 'code') md += `\`\`\`\n${text}\n\`\`\`\n\n`;
+    else md += `${text}\n\n`;
   }
+  return md.trim();
 }
 
-// Load config safely from host storage
-window.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'NOTION_SAVE_CONFIG') {
-    config = event.data.config;
-    localStorage.setItem('notion_sync_config', JSON.stringify(config));
-  } else if (event.data && event.data.type === 'NOTION_GET_CONFIG') {
-    if (event.source) {
-      iframeSource = event.source;
-      iframeOrigin = event.origin || '*';
-      (async () => {
-        let spProjects = [];
-        let hostLogs = [];
-        try {
-          if (typeof PluginAPI !== 'undefined') {
-            let rawProjects = [];
-            if (PluginAPI.getAllProjects) {
-              rawProjects = await PluginAPI.getAllProjects();
-            } else if (PluginAPI.getAppState) {
-              const state = await PluginAPI.getAppState();
-              if (state && state.project && state.project.entities) {
-                rawProjects = Object.values(state.project.entities);
-              }
-            }
-            if (rawProjects && Array.isArray(rawProjects)) {
-              spProjects = rawProjects.map(p => ({ id: p.id, title: p.title }));
-            }
-          }
-        } catch (e) { 
-          hostLogs.push('Error fetching SP projects in host: ' + e.message); 
-        }
-        
-        event.source.postMessage({ 
-          type: 'NOTION_CONFIG_DATA', 
-          config: config, 
-          spProjects: spProjects,
-          hostLogs: hostLogs
-        }, '*');
-      })();
-    }
+/** Splits text into rich text items, because Notion rejects items over 2000 characters. */
+function toRichText(text) {
+  const items = [];
+  let start = 0;
+  while (start < text.length && items.length < MAX_RICH_TEXT_ITEMS) {
+    let end = Math.min(start + MAX_TEXT_LENGTH, text.length);
+    const last = text.charCodeAt(end - 1);
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--; // keep emoji intact
+    items.push({ type: 'text', text: { content: text.slice(start, end) } });
+    start = end;
   }
-});
-
-async function getPluginConfig() {
-  return config;
+  return items;
 }
 
-// --- ID Encoding Helpers ---
-const ZW_PREFIX = '\u200D\u200D\u200D';
-const ZW_SUFFIX = '\u200D\u200D\u200D';
+// --- Config ----------------------------------------------------------------
 
-function encodeId(idStr) {
-  return Array.from(idStr).map(c => 
-    c.charCodeAt(0).toString(2).padStart(8, '0').split('').map(b => b === '1' ? '\u200C' : '\u200B').join('')
-  ).join('');
+function cleanMapping(raw) {
+  const str = (key) => (typeof raw[key] === 'string' ? raw[key] : '');
+  const statuses = Array.isArray(raw.importStatuses) ? raw.importStatuses : [];
+  return {
+    notionDbId: str('notionDbId'),
+    spProjectId: str('spProjectId'),
+    statusProperty: str('statusProperty'),
+    statusPropertyType: str('statusPropertyType'),
+    importStatuses: statuses.filter((s) => typeof s === 'string'),
+    completeStatus: str('completeStatus'),
+    deleteStatus: str('deleteStatus'),
+    notesMapping: str('notesMapping'),
+    pushNewTasks: raw.pushNewTasks === true,
+    pushExisting: raw.pushExisting === true,
+    pushSince: Number(raw.pushSince) || 0,
+    defaultPushStatus: str('defaultPushStatus'),
+    pushNotesMapping: str('pushNotesMapping'),
+  };
 }
 
-function decodeId(encodedStr) {
-  const binary = Array.from(encodedStr).map(c => c === '\u200C' ? '1' : '0').join('');
-  let str = '';
-  for (let i = 0; i < binary.length; i += 8) {
-    str += String.fromCharCode(parseInt(binary.slice(i, i+8), 2));
-  }
-  return str;
+/** Keeps known fields only, so the token can never end up in the config. */
+function cleanConfig(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const frequency = Math.round(Number(source.syncFrequency)) || 1;
+  return {
+    syncFrequency: Math.min(60, Math.max(1, frequency)),
+    mappings: (Array.isArray(source.mappings) ? source.mappings : [])
+      .filter((m) => m && typeof m === 'object')
+      .map(cleanMapping),
+  };
 }
 
-function embedId(title, idStr) {
-  return title + ZW_PREFIX + encodeId(idStr) + ZW_SUFFIX;
-}
-
-function extractId(title) {
-  if (!title) return null;
-  const match = title.match(new RegExp(ZW_PREFIX + '([\\u200B\\u200C]+)' + ZW_SUFFIX));
-  if (match) return decodeId(match[1]);
+function mappingProblem(mapping) {
+  if (!mapping.notionDbId || !mapping.spProjectId) return 'database or project is missing';
+  if (!mapping.statusProperty) return 'no status property selected';
+  if (!mapping.importStatuses.length) return 'no import status selected';
   return null;
 }
 
-// --- Notion API Helper ---
-async function notionApi(endpoint, method, body, token) {
-  const url = `https://api.notion.com/v1${endpoint}`;
-  const res = await fetch(url, {
-    method: method,
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Notion-Version': '2022-06-28',
-      'Content-Type': 'application/json'
-    },
-    body: body ? JSON.stringify(body) : undefined
-  });
-  if (!res.ok) {
-    throw new Error(`Notion API Error: ${res.status} ${res.statusText}`);
-  }
-  return res.json();
+// --- Sync decision ---------------------------------------------------------
+
+/** SP's own definition: finished, but deliberately not completed. */
+function isWontDo(task) {
+  return !!task.isDone && task.wontDoOn != null && task.wontDoOn === task.doneOn;
 }
 
-// --- Sync Logic ---
-let isSyncing = false;
+/**
+ * Compares both sides with the state after the last sync (`link`) to find out
+ * which side changed. A Notion status that is neither an import status nor the
+ * complete status never completes a task.
+ *
+ * link.status is undefined if the link was restored from the task notes. Repeated,
+ * duplicated and restored tasks copy these notes, so a completed or deleted page
+ * may belong to an older task: then the open task is left alone.
+ */
+function decideAction({ taskDone, status, link, isActive, completeStatus, deleteStatus }) {
+  const isKnown = link.status !== undefined;
+  const pageChanged = isKnown && status !== link.status;
 
-const delay = ms => new Promise(r => setTimeout(r, ms));
-
-function notionBlocksToMarkdown(blocks) {
-  let bodyMd = '';
-  for (const block of blocks) {
-    if (block.type === 'paragraph' && block.paragraph.rich_text.length) {
-      bodyMd += block.paragraph.rich_text.map(t => t.plain_text).join('') + '\n\n';
-    } else if (block.type.startsWith('heading_')) {
-      const level = parseInt(block.type.split('_')[1]);
-      bodyMd += '#'.repeat(level) + ' ' + block[block.type].rich_text.map(t => t.plain_text).join('') + '\n\n';
-    } else if (block.type === 'bulleted_list_item') {
-      bodyMd += '- ' + block.bulleted_list_item.rich_text.map(t => t.plain_text).join('') + '\n';
-    } else if (block.type === 'numbered_list_item') {
-      bodyMd += '1. ' + block.numbered_list_item.rich_text.map(t => t.plain_text).join('') + '\n';
-    } else if (block.type === 'to_do') {
-      bodyMd += (block.to_do.checked ? '- [x] ' : '- [ ] ') + block.to_do.rich_text.map(t => t.plain_text).join('') + '\n';
-    }
+  if (deleteStatus && status === deleteStatus) {
+    // Never delete a task that the user completed or reopened in the meantime.
+    return pageChanged && !taskDone && !link.done ? 'deleteInSp' : 'none';
   }
-  return bodyMd.trim();
+  const isComplete = !!completeStatus && status === completeStatus;
+  if (taskDone && !isComplete) {
+    if (!link.done) return completeStatus ? 'completeInNotion' : 'none';
+    return isActive && pageChanged ? 'reopenInSp' : 'none';
+  }
+  if (!taskDone && isComplete && isKnown) {
+    return link.done && !pageChanged ? 'reopenInNotion' : 'completeInSp';
+  }
+  return 'none';
 }
 
-async function runSync() {
-  if (isSyncing) {
-    sendLog('runSync skipped: already syncing');
-    return;
+// --- Sync engine -----------------------------------------------------------
+
+function createNotionSync({ api, storage, sleep, now }) {
+  let config = cleanConfig({});
+  let token = null;
+  // pageId -> { taskId, dbId, status, done, openStatus, gone, unavailable }
+  // status/done: both sides after the last sync. openStatus: where to go back to when reopened.
+  // gone: project of a task deleted in SP. unavailable: page in the trash or no longer shared.
+  let links = {};
+  let savedLinks = '{}';
+  let hasUnsavedLinks = false;
+  let lastReportedProblem = '';
+  let currentRun = null;
+  let rerunRequested = false;
+  let lastSyncAt = 0;
+  let nextRequestAt = 0;
+  const logLines = [];
+  const lastCheckedAt = new Map(); // pageId -> time, for pages outside the import statuses
+  const unresolvablePages = new Set();
+  const lostPushes = new Map(); // taskId -> push without an answer, the page may exist anyway
+  // Tasks completed by the user while a sync runs on an older task list.
+  const hooksInFlight = new Set();
+  let touchedTasks = new Set();
+
+  function log(message) {
+    logLines.push(`[${new Date(now()).toISOString()}] ${message}`);
+    if (logLines.length > MAX_LOG_LINES) logLines.shift();
   }
-  isSyncing = true;
-  sendLog('runSync started');
 
-  try {
-    const currentConfig = await getPluginConfig();
-    const token = currentConfig.notionToken;
-    
-    if (!token) {
-      sendLog('No token found, aborting sync');
-      isSyncing = false;
-      return;
-    }
-    
-    const mappings = currentConfig.mappings || [];
-    if (mappings.length === 0) {
-      sendLog('No mappings found, aborting sync');
-      isSyncing = false;
-      return;
-    }
+  // --- Storage ---
 
-    sendLog(`Fetching SP tasks...`);
-    const spTasks = await PluginAPI.getTasks();
-    sendLog(`Fetched ${spTasks.length} SP tasks`);
-    
-    let importedCount = 0;
-    let completedCount = 0;
-    let resolvedOfflineCount = 0;
-    let totalPushedCount = 0;
-    
-    for (let i = 0; i < mappings.length; i++) {
-      try {
-        const mapping = mappings[i];
-        sendLog(`Processing mapping ${i + 1}/${mappings.length}...`);
-        if (!mapping.notionDbId || !mapping.spProjectId) continue;
-        
-        const statusProp = mapping.statusProperty || 'Status';
-        const importStatuses = mapping.importStatuses && mapping.importStatuses.length > 0 
-          ? mapping.importStatuses 
-          : (mapping.importStatus ? [mapping.importStatus] : ['Not started']);
-        const completeStatus = mapping.completeStatus || 'Done';
-
-        if (importStatuses.length === 0) {
-          sendLog(`Skipping mapping ${i + 1}: no importStatuses`);
-          continue;
-        }
-
-        // 1. Fetch active tasks from Notion
-        let items = [];
-        let hasMore = true;
-        let nextCursor = undefined;
-
-        sendLog(`Querying Notion for mapping ${i + 1} with ${importStatuses.length} statuses...`);
-        while (hasMore) {
-          const orConditions = [];
-          importStatuses.forEach(status => {
-            if (status === '__EMPTY__') {
-              if (mapping.statusPropertyType === 'select') {
-                orConditions.push({ property: statusProp, select: { is_empty: true } });
-              } else {
-                orConditions.push({ property: statusProp, status: { is_empty: true } });
-              }
-            } else {
-              if (mapping.statusPropertyType === 'select') {
-                orConditions.push({ property: statusProp, select: { equals: status } });
-              } else {
-                orConditions.push({ property: statusProp, status: { equals: status } });
-              }
-            }
-          });
-
-          const filterBody = {
-            filter: {
-              or: orConditions
-            },
-            start_cursor: nextCursor
-          };
-
-          sendLog(`Executing Notion API search query (cursor: ${nextCursor || 'first'})...`);
-          const data = await notionApi(`/databases/${mapping.notionDbId}/query`, 'POST', filterBody, token);
-          if (data.results) items = items.concat(data.results);
-          hasMore = data.has_more;
-          nextCursor = data.next_cursor;
-        }
-        sendLog(`Fetched ${items.length} active items from Notion for mapping ${i + 1}`);
-
-        // 2. Import new tasks
-        for (const item of items) {
-          const issueIdStr = `notion_${mapping.notionDbId}_${item.id}`;
-          const exists = spTasks.find(t => 
-             (t.issueId === issueIdStr) || 
-             (extractId(t.title) === issueIdStr)
-          );
-
-          if (!exists) {
-            let pageTitle = 'Untitled';
-            for (const key in item.properties) {
-              if (item.properties[key].type === 'title') {
-                const titleArr = item.properties[key].title;
-                if (titleArr && titleArr.length > 0) {
-                  pageTitle = titleArr.map(t => t.plain_text).join('');
-                }
-                break;
-              }
-            }
-
-            let taskNotes = `[Open in Notion](${item.url})`;
-            
-            if (mapping.notesMapping) {
-              if (mapping.notesMapping === '__PAGE_BODY__') {
-                sendLog(`Fetching page blocks for item ${item.id}...`);
-                try {
-                  const blockData = await notionApi(`/blocks/${item.id}/children?page_size=100`, 'GET', null, token);
-                  sendLog(`Retrieved blocks: ${blockData?.results?.length || 0} items. Raw: ${JSON.stringify(blockData).substring(0, 150)}`);
-                  if (blockData && blockData.results) {
-                    const md = notionBlocksToMarkdown(blockData.results);
-                    sendLog(`Parsed markdown length: ${md.length} characters`);
-                    if (md) taskNotes += `\n\n---\n\n${md}`;
-                  }
-                  await delay(350); // Rate limit protection
-                } catch(err) {
-                  sendLog(`Failed to fetch blocks for ${item.id}: ${err.message}`);
-                }
-              } else {
-                const prop = item.properties[mapping.notesMapping];
-                if (prop) {
-                  let propText = '';
-                  if (prop.rich_text) propText = prop.rich_text.map(t => t.plain_text).join('');
-                  else if (prop.title) propText = prop.title.map(t => t.plain_text).join('');
-                  else if (prop.select) propText = prop.select.name;
-                  else if (prop.multi_select) propText = prop.multi_select.map(s => s.name).join(', ');
-                  
-                  if (propText) taskNotes += `\n\n---\n\n**${mapping.notesMapping}:**\n${propText}`;
-                }
-              }
-            }
-
-            try {
-              await PluginAPI.addTask({
-                title: embedId(pageTitle, issueIdStr),
-                projectId: mapping.spProjectId,
-                notes: taskNotes
-              });
-              importedCount++;
-            } catch(e) {
-              console.error('Failed to add SP task', e);
-            }
-          }
-        }
-
-        // 3. Mark tasks complete in SP if they were completed in Notion
-        // 4. Offline Resolution: Mark tasks complete in Notion if they are done in SP but Notion still has them active
-        for (const t of spTasks) {
-          if (!t.isDone) {
-            const tIssueId = extractId(t.title);
-            if (tIssueId && tIssueId.startsWith(`notion_${mapping.notionDbId}_`)) {
-              const stillActive = items.find(item => `notion_${mapping.notionDbId}_${item.id}` === tIssueId);
-              if (!stillActive) {
-                try {
-                  let shouldDelete = false;
-                  if (mapping.deleteStatus) {
-                    const pageId = tIssueId.split('_')[2];
-                    const page = await notionApi(`/pages/${pageId}`, 'GET', null, token);
-                    await delay(350); // Rate limit protection
-                    const propData = page.properties[statusProp];
-                    if (propData) {
-                      let currentStatus = '';
-                      if (propData.type === 'status' && propData.status) currentStatus = propData.status.name;
-                      else if (propData.type === 'select' && propData.select) currentStatus = propData.select.name;
-                      
-                      if (currentStatus === mapping.deleteStatus) {
-                        shouldDelete = true;
-                      }
-                    }
-                  }
-                  
-                  if (shouldDelete) {
-                    await PluginAPI.deleteTask(t.id);
-                    PluginAPI.showSnack({ msg: `Task deleted via Notion sync`, type: 'INFO' });
-                  } else {
-                    await PluginAPI.updateTask(t.id, { isDone: true });
-                    PluginAPI.showSnack({ msg: `Task completed via Notion sync`, type: 'SUCCESS' });
-                    completedCount++;
-                  }
-                } catch(e) {
-                  console.error('Failed to complete/delete SP task', e);
-                }
-              }
-            }
-          } else {
-            const tIssueId = extractId(t.title);
-            if (tIssueId && tIssueId.startsWith(`notion_${mapping.notionDbId}_`)) {
-              const activeInNotion = items.find(item => `notion_${mapping.notionDbId}_${item.id}` === tIssueId);
-              if (activeInNotion) {
-                const pageId = activeInNotion.id;
-                const propData = activeInNotion.properties[statusProp];
-                if (propData) {
-                  const updateBody = { properties: {} };
-                  if (propData.type === 'status') {
-                    updateBody.properties[statusProp] = { status: { name: completeStatus } };
-                  } else if (propData.type === 'select') {
-                    updateBody.properties[statusProp] = { select: { name: completeStatus } };
-                  }
-                  
-                  try {
-                    await notionApi(`/pages/${pageId}`, 'PATCH', updateBody, token);
-                    resolvedOfflineCount++;
-                  } catch(e) {
-                    console.error('Failed offline resolution for task', t.id, e);
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // 5. Push new SP tasks to Notion
-        if (mapping.pushNewTasks && mapping.defaultPushStatus) {
-          const newSpTasks = spTasks.filter(t => t.projectId === mapping.spProjectId && !t.isDone && extractId(t.title) === null);
-          
-          if (newSpTasks.length > 0) {
-            sendLog(`Found ${newSpTasks.length} new SP tasks to push to Notion.`);
-            
-            // Fetch DB schema to find the title property key
-            let titlePropKey = 'Name';
-            try {
-              const dbObj = await notionApi(`/databases/${mapping.notionDbId}`, 'GET', null, token);
-              for (const key in dbObj.properties) {
-                if (dbObj.properties[key].type === 'title') {
-                  titlePropKey = key;
-                  break;
-                }
-              }
-            } catch(err) {
-              sendLog(`Failed to fetch DB schema for title key: ${err.message}`);
-            }
-
-            for (const t of newSpTasks) {
-              try {
-                sendLog(`Pushing task "${t.title}" to Notion...`);
-                const createBody = {
-                  parent: { database_id: mapping.notionDbId },
-                  properties: {}
-                };
-                
-                // Set Title
-                createBody.properties[titlePropKey] = {
-                  title: [{ text: { content: t.title } }]
-                };
-                
-                // Set Status
-                if (mapping.statusPropertyType === 'status') {
-                  createBody.properties[statusProp] = { status: { name: mapping.defaultPushStatus } };
-                } else if (mapping.statusPropertyType === 'select') {
-                  createBody.properties[statusProp] = { select: { name: mapping.defaultPushStatus } };
-                }
-                
-                // Push Notes
-                if (mapping.pushNotesMapping && t.notes) {
-                  const safeNotes = t.notes.substring(0, 2000);
-                  if (mapping.pushNotesMapping === '__PAGE_BODY__') {
-                    createBody.children = [
-                      {
-                        object: 'block',
-                        type: 'paragraph',
-                        paragraph: { rich_text: [{ type: 'text', text: { content: safeNotes } }] }
-                      }
-                    ];
-                  } else {
-                    createBody.properties[mapping.pushNotesMapping] = {
-                      rich_text: [{ type: 'text', text: { content: safeNotes } }]
-                    };
-                  }
-                }
-                
-                const newPage = await notionApi('/pages', 'POST', createBody, token);
-                await delay(350); // Rate limit protection
-                
-                // Link back in SP
-                const issueIdStr = `notion_${mapping.notionDbId}_${newPage.id}`;
-                const newTitle = embedId(t.title, issueIdStr);
-                const appendedNotes = t.notes ? t.notes + `\n\n---\n\n[Open in Notion](${newPage.url})` : `[Open in Notion](${newPage.url})`;
-                
-                await PluginAPI.updateTask(t.id, { title: newTitle, notes: appendedNotes });
-                totalPushedCount++;
-              } catch(err) {
-                sendLog(`Failed to push SP task "${t.title}" to Notion: ${err.message}`);
-              }
-            }
-          }
-        }
-      } catch (mappingErr) {
-        sendLog(`Error processing mapping ${i + 1}: ${mappingErr.message}`);
-        console.error('Mapping error', mappingErr);
-      }
-    }
-    
-    if (iframeSource) {
-      try {
-        iframeSource.postMessage({ 
-          type: 'NOTION_SYNC_RESULT', 
-          message: `Sync complete: ${importedCount} imported, ${completedCount} marked complete locally, ${resolvedOfflineCount} completed in Notion, ${totalPushedCount} pushed to Notion.` 
-        }, iframeOrigin);
-      } catch (err) {}
-    }
-  } catch (e) {
-    console.error('Error during background Notion sync', e);
-    sendLog(`Sync Error: ${e.message}`);
-    if (iframeSource) {
-      try {
-        iframeSource.postMessage({ 
-          type: 'NOTION_SYNC_RESULT', 
-          message: `Sync failed: ${e.message}` 
-        }, iframeOrigin);
-      } catch (err) {}
-    }
-  } finally {
-    isSyncing = false;
-    sendLog('runSync finished');
-  }
-}
-
-// Register Hooks and Timers
-PluginAPI.registerHook(PluginAPI.Hooks.TASK_COMPLETE, async (payload) => {
-  const currentConfig = await getPluginConfig();
-  const token = currentConfig.notionToken;
-  if (!token) return;
-
-  const task = payload.task;
-  if (!task) return;
-
-  let issueIdStr = extractId(task.title);
-
-  if (issueIdStr && issueIdStr.startsWith('notion_')) {
-    const parts = issueIdStr.split('_');
-    const dbId = parts[1];
-    const pageId = parts[2];
-
-    const mapping = (currentConfig.mappings || []).find(m => m.notionDbId === dbId);
-    if (!mapping) return;
-    
-    const statusProp = mapping.statusProperty || 'Status';
-    const completeStatus = mapping.completeStatus || 'Done';
-
+  function loadConfig() {
     try {
-      const page = await notionApi(`/pages/${pageId}`, 'GET', null, token);
-      const propData = page.properties[statusProp];
-      
-      if (propData) {
-        const updateBody = { properties: {} };
-        if (propData.type === 'status') {
-          updateBody.properties[statusProp] = { status: { name: completeStatus } };
-        } else if (propData.type === 'select') {
-          updateBody.properties[statusProp] = { select: { name: completeStatus } };
-        } else {
-          return;
-        }
-        
-        await notionApi(`/pages/${pageId}`, 'PATCH', updateBody, token);
-        PluginAPI.showSnack({ msg: 'Notion task marked completed!', type: 'SUCCESS' });
-      }
+      return cleanConfig(JSON.parse(storage.getItem(CONFIG_KEY)));
     } catch (e) {
-      console.error('Failed to update Notion Task', e);
-      // Fails silently if offline; runSync will catch it later!
+      log('Stored settings are unreadable, starting with empty ones');
+      return cleanConfig({});
     }
   }
-});
 
-let lastSyncTime = 0;
-let lastProcessedManualRequest = 0;
-
-setInterval(async () => {
-  const currentConfig = await getPluginConfig();
-  const freqMinutes = currentConfig.syncFrequency || 1;
-  const freqMs = freqMinutes * 60 * 1000;
-  const now = Date.now();
-
-  const manualRequest = currentConfig.lastManualSyncRequest || 0;
-  const shouldSyncManual = manualRequest > lastProcessedManualRequest;
-  const shouldSyncAuto = now - lastSyncTime >= freqMs;
-
-  if (shouldSyncManual || shouldSyncAuto) {
-    if (shouldSyncManual) {
-      lastProcessedManualRequest = manualRequest;
-    }
-    lastSyncTime = now;
-    await runSync();
+  async function init() {
+    config = loadConfig();
+    token = await api.getSecret(TOKEN_SECRET_KEY);
+    await loadLinks();
   }
-}, 5000);
 
-setTimeout(runSync, 5000);
+  async function loadLinks() {
+    if (hasUnsavedLinks) return; // saving failed before, so the stored links are outdated
+    const raw = await api.loadSyncedData(LINKS_DATA_KEY);
+    let parsed = null;
+    try {
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      log('Stored links are unreadable, rebuilding them from the task notes');
+    }
+    links = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    savedLinks = JSON.stringify(links);
+  }
 
-console.log('Notion Sync plugin loaded!');
+  async function saveLinks() {
+    const json = JSON.stringify(links);
+    if (json === savedLinks) return;
+    hasUnsavedLinks = true;
+    await api.persistDataSynced(json, LINKS_DATA_KEY);
+    savedLinks = json;
+    hasUnsavedLinks = false;
+  }
+
+  // --- Notion requests ---
+
+  async function waitForRequestSlot() {
+    const slot = Math.max(now(), nextRequestAt);
+    nextRequestAt = slot + REQUEST_GAP_MS;
+    const wait = slot - now();
+    if (wait > 0) await sleep(wait);
+  }
+
+  /** PluginAPI.request only reaches the hosts in the manifest, so the token cannot go anywhere else. */
+  async function notion(method, endpoint, body) {
+    for (let attempt = 0; ; attempt++) {
+      await waitForRequestSlot();
+      try {
+        return await api.request(NOTION_API + endpoint, {
+          method,
+          headers: { Authorization: `Bearer ${token}`, 'Notion-Version': NOTION_VERSION },
+          body,
+          timeout: REQUEST_TIMEOUT_MS,
+        });
+      } catch (e) {
+        const body = (e.error && typeof e.error === 'object' && e.error) || {};
+        const isBlocked = body.code === 'public_api_request_blocked';
+        const canRetry = (e.status === 429 && !isBlocked) || e.status === 529 || (method === 'GET' && e.status >= 500);
+        if (!canRetry || attempt >= MAX_RETRIES) {
+          if (!e.status) log(`Request failed: ${e.message}`);
+          const error = new Error(e.status ? `Notion ${e.status}: ${body.message || 'request failed'}` : OFFLINE);
+          error.status = e.status;
+          throw error;
+        }
+        // The app does not pass on the Retry-After header, but Notion repeats it in the body.
+        const retryAfter = Number((body.additional_data || {}).retry_after);
+        const seconds = retryAfter > 0 ? Math.min(retryAfter, 60) : 2 ** (attempt + 1);
+        log(`Notion answered ${e.status}, retrying in ${seconds}s`);
+        await sleep(seconds * 1000);
+      }
+    }
+  }
+
+  async function fetchAllPages(request) {
+    let results = [];
+    let cursor;
+    for (let i = 0; i < MAX_PAGES_PER_LIST; i++) {
+      const data = await request(cursor);
+      results = results.concat(data.results || []);
+      if (!data.has_more) return results;
+      cursor = data.next_cursor;
+    }
+    // A partial list would look like missing pages, so never continue with one.
+    throw new Error(`Notion list has more than ${MAX_PAGES_PER_LIST * 100} entries`);
+  }
+
+  function queryPages(dbId, filter) {
+    return fetchAllPages((cursor) =>
+      notion('POST', `/databases/${dbId}/query`, { filter, page_size: 100, start_cursor: cursor }),
+    );
+  }
+
+  const getPage = (pageId) => notion('GET', `/pages/${pageId}`);
+
+  async function writeStatus(page, mapping, status) {
+    const prop = page.properties[mapping.statusProperty];
+    await notion('PATCH', `/pages/${page.id}`, {
+      properties: { [mapping.statusProperty]: statusValue(prop.type, status) },
+    });
+  }
+
+  async function listDatabases() {
+    const databases = await fetchAllPages((cursor) =>
+      notion('POST', '/search', {
+        filter: { value: 'database', property: 'object' },
+        page_size: 100,
+        start_cursor: cursor,
+      }),
+    );
+    return databases.map((db) => ({
+      id: db.id,
+      title: plainText(db.title) || db.id,
+      properties: Object.entries(db.properties || {}).map(([name, prop]) => ({
+        name,
+        type: prop.type,
+        options: ((prop[prop.type] || {}).options || []).map((o) => o.name),
+      })),
+    }));
+  }
+
+  // --- Sync steps ---
+
+  function linksOf(dbId) {
+    return Object.entries(links).filter(([, link]) => link.dbId === dbId);
+  }
+
+  function groupByDatabase(report) {
+    const groups = new Map();
+    const pairs = new Map(); // two mappings for the same pair would compete for the same tasks
+    config.mappings.forEach((mapping, i) => {
+      const pair = `${mapping.notionDbId} ${mapping.spProjectId}`;
+      const problem =
+        mappingProblem(mapping) || (pairs.has(pair) && `same database and project as mapping ${pairs.get(pair)}`);
+      if (problem) {
+        report.problems.add(`Mapping ${i + 1} skipped: ${problem}`);
+        return;
+      }
+      pairs.set(pair, i + 1);
+      if (!groups.has(mapping.notionDbId)) groups.set(mapping.notionDbId, []);
+      groups.get(mapping.notionDbId).push(mapping);
+    });
+    return groups;
+  }
+
+  function mappingForTask(mappings, task) {
+    return mappings.find((m) => m.spProjectId === task.projectId) || mappings[0];
+  }
+
+  /** Restores lost links from the Notion link in the task notes. */
+  async function restoreLinks(tasks) {
+    const linkedTasks = new Set(Object.values(links).map((l) => l.taskId));
+    const taskIds = new Set(tasks.map((t) => t.id));
+
+    for (const task of tasks) {
+      const pageId = linkedTasks.has(task.id) ? null : pageIdFromNotes(task.notes);
+      if (!pageId || unresolvablePages.has(pageId)) continue;
+      const link = links[pageId];
+      if (link && (!link.gone || taskIds.has(link.taskId))) continue; // the page belongs to another task
+
+      let dbId = null;
+      try {
+        const page = await getPage(pageId);
+        dbId = page.parent && page.parent.database_id;
+      } catch (e) {
+        log(`Could not look up a linked page: ${e.message}`);
+        if (e.status !== 404) continue;
+      }
+      if (dbId) links[pageId] = { taskId: task.id, dbId: normalizeId(dbId) };
+      else unresolvablePages.add(pageId);
+    }
+  }
+
+  /** A task can be completed and archived before a sync saw it, e.g. offline or on another device. */
+  async function completeArchivedTask(mappings, pageId, link, task, hit, report) {
+    const mapping = mappingForTask(mappings, task);
+    if (!mapping.completeStatus) return false;
+    const page = hit ? hit.page : await getPage(pageId);
+    const status = readStatus(page, mapping.statusProperty);
+    const isFinal = status === mapping.completeStatus || status === mapping.deleteStatus;
+    if (!isTrashed(page) && status !== undefined && !isFinal) {
+      await writeStatus(page, mapping, mapping.completeStatus);
+      report.updatedInNotion++;
+    }
+    Object.assign(link, { done: true, status: mapping.completeStatus });
+    return true;
+  }
+
+  async function handleMissingTask(mappings, pageId, link, active, report) {
+    const hit = active.get(pageId);
+    if (link.gone) {
+      // Import it again once the page left the import statuses or the database got another project.
+      if (!hit || link.gone !== hit.mapping.spProjectId) delete links[pageId];
+      return;
+    }
+    if (link.done) {
+      if (!hit) {
+        delete links[pageId];
+        return;
+      }
+      // Right after a change, the query can still return the old status.
+      const status = readStatus(await getPage(pageId), hit.mapping.statusProperty);
+      if (status === link.status) active.delete(pageId);
+      else delete links[pageId]; // reopened in Notion after the task was archived: import again
+      return;
+    }
+    const archive = await report.getArchivedTasks();
+    if (!archive.size) return; // SP returns an empty list if it cannot load the archive: decide later
+    const task = archive.get(link.taskId);
+    if (task && task.isDone && !isWontDo(task) && (await completeArchivedTask(mappings, pageId, link, task, hit, report))) {
+      active.delete(pageId);
+      if (!hit) delete links[pageId];
+    } else if (hit) {
+      link.gone = hit.mapping.spProjectId; // deleted in SP: do not import it again
+    } else {
+      delete links[pageId];
+    }
+  }
+
+  /** Linked tasks that are no longer in the task list: archived or deleted in SP. */
+  async function handleMissingTasks(dbId, mappings, active, tasksById, report) {
+    if (!tasksById.size) return; // SP may not have loaded its tasks yet
+    for (const [pageId, link] of linksOf(dbId)) {
+      if (tasksById.has(link.taskId)) {
+        delete link.gone;
+        continue;
+      }
+      try {
+        await handleMissingTask(mappings, pageId, link, active, report);
+      } catch (e) {
+        if (e.status === 404) delete links[pageId];
+        else report.problems.add(`Update failed: ${e.message}`);
+      }
+    }
+  }
+
+  async function buildNotes(page, mapping) {
+    let notes = notionLink(page);
+    if (mapping.notesMapping === PAGE_BODY) {
+      const blocks = await fetchAllPages((cursor) =>
+        notion('GET', `/blocks/${page.id}/children?page_size=100${cursor ? `&start_cursor=${encodeURIComponent(cursor)}` : ''}`),
+      );
+      const md = blocksToMarkdown(blocks);
+      if (md) notes += `\n\n---\n\n${md}`;
+    } else if (mapping.notesMapping) {
+      const text = propertyToText(page.properties[mapping.notesMapping]);
+      if (text) notes += `\n\n---\n\n**${mapping.notesMapping}:**\n${text}`;
+    }
+    return notes;
+  }
+
+  async function importPages(dbId, active, tasks, report) {
+    const linkedTasks = new Set(Object.values(links).map((l) => l.taskId));
+    const taskByPage = new Map();
+    for (const task of tasks) {
+      const pageId = !linkedTasks.has(task.id) && pageIdFromNotes(task.notes);
+      if (pageId && !taskByPage.has(pageId)) taskByPage.set(pageId, task.id);
+    }
+    for (const [pageId, { page, mapping }] of active) {
+      if (links[pageId]) continue;
+      if (taskByPage.has(pageId)) {
+        // restoreLinks could not look the page up, e.g. while Notion was not reachable.
+        links[pageId] = { taskId: taskByPage.get(pageId), dbId };
+        continue;
+      }
+      try {
+        const notes = await buildNotes(page, mapping);
+        const taskId = await api.addTask({
+          title: pageTitle(page),
+          projectId: mapping.spProjectId,
+          notes,
+          isIgnoreShortSyntax: true,
+        });
+        const status = readStatus(page, mapping.statusProperty);
+        links[pageId] = { taskId, dbId, status, openStatus: status, done: false };
+        report.imported++;
+      } catch (e) {
+        report.problems.add(`Import failed: ${e.message}`);
+      }
+    }
+  }
+
+  /** Pages outside the import statuses need one request each, so spread them over several syncs. */
+  function selectPagesToCheck(dbId, mappings, active, tasksById) {
+    const urgent = [];
+    const background = [];
+    const isImportStatus = (status) => mappings.some((m) => m.importStatuses.includes(status));
+    for (const [pageId, link] of linksOf(dbId)) {
+      const task = tasksById.get(link.taskId);
+      if (!task || isWontDo(task) || active.has(pageId) || (task.isDone && link.done)) continue;
+      if (link.unavailable && now() - (lastCheckedAt.get(pageId) || 0) < UNAVAILABLE_CHECK_MS) continue;
+      const isSettled =
+        link.unavailable ||
+        (link.status === undefined
+          ? lastCheckedAt.has(pageId) // restored link that was left alone
+          : !link.done && !task.isDone && !isImportStatus(link.status));
+      (isSettled ? background : urgent).push(pageId);
+    }
+    background.sort((a, b) => (lastCheckedAt.get(a) || 0) - (lastCheckedAt.get(b) || 0));
+    return urgent.concat(background.slice(0, MAX_BACKGROUND_CHECKS));
+  }
+
+  async function applyToTask(link, task, changes, newState) {
+    const previous = { ...link };
+    Object.assign(link, newState); // first, so the TASK_COMPLETE hook knows this came from Notion
+    try {
+      await api.updateTask(task.id, changes);
+    } catch (e) {
+      Object.assign(link, { done: previous.done, status: previous.status });
+      throw e;
+    }
+  }
+
+  async function reconcile(mappings, pageId, page, task, report, isFresh) {
+    const link = links[pageId];
+    const mapping = mappingForTask(mappings, task);
+    if (isTrashed(page)) {
+      link.unavailable = true; // keep the task, the user decides what happens to it
+      return;
+    }
+    delete link.unavailable;
+    const status = readStatus(page, mapping.statusProperty);
+    if (status === undefined) {
+      report.problems.add(`Status property "${mapping.statusProperty}" not found in Notion`);
+      return;
+    }
+    const { completeStatus, deleteStatus } = mapping;
+    const isFinal = status === completeStatus || status === deleteStatus;
+    const isActive = !isFinal && mappings.some((m) => m.importStatuses.includes(status));
+    if (touchedTasks.has(task.id)) return;
+
+    const action = decideAction({ taskDone: !!task.isDone, status, link, isActive, completeStatus, deleteStatus });
+    if (action === 'reopenInSp' && !isFresh) {
+      // Right after the user completed the task, the query can still return the old status.
+      await reconcile(mappings, pageId, await getPage(pageId), task, report, true);
+      return;
+    }
+    if (!isFinal) link.openStatus = status;
+
+    if (action === 'completeInNotion') {
+      await writeStatus(page, mapping, completeStatus);
+      Object.assign(link, { done: true, status: completeStatus });
+      report.updatedInNotion++;
+    } else if (action === 'reopenInNotion') {
+      // The mapping may have changed since, so never go back to the complete or delete status.
+      const target = [link.openStatus, ...mapping.importStatuses].find(
+        (s) => s && s !== completeStatus && s !== deleteStatus,
+      );
+      if (!target) return;
+      await writeStatus(page, mapping, target);
+      Object.assign(link, { done: false, status: target });
+      report.updatedInNotion++;
+    } else if (action === 'completeInSp') {
+      await applyToTask(link, task, { isDone: true }, { done: true, status });
+      report.updatedInSp++;
+    } else if (action === 'reopenInSp') {
+      await applyToTask(link, task, { isDone: false }, { done: false, status });
+      report.updatedInSp++;
+    } else if (action === 'deleteInSp') {
+      await api.deleteTask(task.id);
+      delete links[pageId];
+      report.deletedInSp++;
+    } else if (link.status !== undefined || !isFinal || task.isDone) {
+      // A restored link to a completed or deleted page stays unknown, see decideAction.
+      Object.assign(link, { done: !!task.isDone, status });
+    }
+  }
+
+  async function reconcileTasks(dbId, mappings, active, tasksById, report) {
+    const run = async (pageId, page) => {
+      const link = links[pageId];
+      const task = link && tasksById.get(link.taskId);
+      if (!task || isWontDo(task)) return;
+      try {
+        await reconcile(mappings, pageId, page || (await getPage(pageId)), task, report, !page);
+      } catch (e) {
+        if (e.status === 404 && links[pageId]) links[pageId].unavailable = true;
+        else report.problems.add(`Update failed: ${e.message}`);
+      }
+    };
+
+    const toCheck = selectPagesToCheck(dbId, mappings, active, tasksById);
+    for (const [pageId, { page }] of active) await run(pageId, page);
+    for (const pageId of toCheck) {
+      lastCheckedAt.set(pageId, now());
+      await run(pageId);
+    }
+  }
+
+  function selectTasksToPush(mapping, tasks) {
+    const linkedTasks = new Set(Object.values(links).map((l) => l.taskId));
+    return tasks.filter(
+      (t) =>
+        t.projectId === mapping.spProjectId &&
+        !t.isDone &&
+        !t.parentId &&
+        !linkedTasks.has(t.id) &&
+        !pageIdFromNotes(t.notes) &&
+        (mapping.pushExisting || (t.created || 0) >= mapping.pushSince),
+    );
+  }
+
+  async function linkPushedTask(taskId, page, dbId, status, report) {
+    links[normalizeId(page.id)] = { taskId, dbId, status, openStatus: status, done: false };
+    report.pushed++;
+    // Read again, because the user may have changed the notes while the page was created.
+    const task = (await api.getTasks()).find((t) => t.id === taskId);
+    if (task) {
+      const link = notionLink(page);
+      await api.updateTask(taskId, { notes: task.notes ? `${task.notes}\n\n---\n\n${link}` : link });
+    }
+    // Saved right away, so a later error cannot create the page twice.
+    await saveLinks().catch((e) => report.problems.add(`Links not saved: ${e.message}`));
+  }
+
+  /** Without an answer to a push, the page may exist anyway: link it instead of creating it twice. */
+  async function findLostPushes(dbId, report) {
+    const pushes = [...lostPushes].filter(([, push]) => push.dbId === dbId);
+    if (!pushes.length) return;
+    const since = new Date(Math.min(...pushes.map(([, push]) => push.at)) - LOST_PUSH_MARGIN_MS).toISOString();
+    const pages = await queryPages(dbId, { timestamp: 'created_time', created_time: { on_or_after: since } });
+    for (const [taskId, { title, status }] of pushes) {
+      lostPushes.delete(taskId);
+      const page = pages.find((p) => !links[normalizeId(p.id)] && pageTitle(p) === title);
+      if (page) await linkPushedTask(taskId, page, dbId, status, report);
+    }
+  }
+
+  async function pushNewTasks(dbId, mapping, report) {
+    if (!mapping.pushNewTasks || !mapping.defaultPushStatus) return;
+    if ([mapping.completeStatus, mapping.deleteStatus].includes(mapping.defaultPushStatus)) {
+      report.problems.add('Push skipped: the default status is also the complete or delete status');
+      return;
+    }
+    const candidates = selectTasksToPush(mapping, await api.getTasks());
+    if (!candidates.length) return;
+
+    const { properties } = await notion('GET', `/databases/${dbId}`);
+    const titleProperty = Object.keys(properties).find((key) => properties[key].type === 'title');
+    const statusType = (properties[mapping.statusProperty] || {}).type;
+    if (!titleProperty || !['status', 'select'].includes(statusType)) {
+      report.problems.add(`Push skipped: status property "${mapping.statusProperty}" not found in Notion`);
+      return;
+    }
+    const notesTarget = mapping.pushNotesMapping;
+    const canPushNotes = notesTarget === PAGE_BODY || (properties[notesTarget] || {}).type === 'rich_text';
+    if (notesTarget && !canPushNotes) {
+      report.problems.add(`Notes not pushed: "${notesTarget}" is not a text property`);
+    }
+
+    for (const task of candidates) {
+      try {
+        const body = {
+          parent: { database_id: dbId },
+          properties: {
+            [titleProperty]: { title: toRichText(task.title) },
+            [mapping.statusProperty]: statusValue(statusType, mapping.defaultPushStatus),
+          },
+        };
+        if (task.notes && canPushNotes) {
+          const richText = toRichText(task.notes);
+          if (notesTarget === PAGE_BODY) {
+            body.children = [{ object: 'block', type: 'paragraph', paragraph: { rich_text: richText } }];
+          } else {
+            body.properties[notesTarget] = { rich_text: richText };
+          }
+        }
+        const status = mapping.defaultPushStatus;
+        const page = await notion('POST', '/pages', body).catch((e) => {
+          if (!e.status || e.status >= 500) {
+            lostPushes.set(task.id, { dbId, title: task.title.trim() || 'Untitled', status, at: now() });
+          }
+          throw e;
+        });
+        await linkPushedTask(task.id, page, dbId, status, report);
+      } catch (e) {
+        report.problems.add(`Push failed: ${e.message}`);
+      }
+    }
+  }
+
+  async function syncDatabase(dbId, mappings, tasks, report) {
+    const active = new Map();
+    for (const mapping of mappings) {
+      for (const page of await queryPages(dbId, statusFilter(mapping))) {
+        const status = readStatus(page, mapping.statusProperty);
+        const isFinal = status === mapping.completeStatus || status === mapping.deleteStatus;
+        if (!isFinal && !active.has(page.id)) active.set(page.id, { page, mapping });
+      }
+    }
+    const tasksById = new Map(tasks.map((t) => [t.id, t]));
+    await handleMissingTasks(dbId, mappings, active, tasksById, report);
+    await findLostPushes(dbId, report); // before the import, the page may have an import status
+    await importPages(dbId, active, tasks, report);
+    await reconcileTasks(dbId, mappings, active, tasksById, report);
+    for (const mapping of mappings) await pushNewTasks(dbId, mapping, report);
+  }
+
+  function createReport() {
+    let archivedTasks = null;
+    return {
+      imported: 0,
+      updatedInSp: 0,
+      deletedInSp: 0,
+      updatedInNotion: 0,
+      pushed: 0,
+      problems: new Set(),
+      getArchivedTasks: async () => {
+        if (!archivedTasks) {
+          archivedTasks = new Map((await api.getArchivedTasks()).map((t) => [t.id, t]));
+        }
+        return archivedTasks;
+      },
+    };
+  }
+
+  /** Automatic syncs run unnoticed, so show a new problem once. Being offline is normal. */
+  function notifyAboutProblems(problems) {
+    const text = problems.filter((p) => p !== OFFLINE).slice(0, 2).join(' | ');
+    if (text && text !== lastReportedProblem) api.showSnack({ msg: `Notion sync: ${text}`, type: 'ERROR' });
+    lastReportedProblem = text;
+  }
+
+  async function syncOnce(isManual) {
+    if (!token) return 'No Notion token saved';
+    const report = createReport();
+    touchedTasks = new Set(hooksInFlight);
+    await loadLinks();
+    const groups = groupByDatabase(report);
+    if (groups.size) {
+      const tasks = (await api.getTasks()).map((t) => ({ ...t }));
+      await restoreLinks(tasks);
+      for (const [dbId, mappings] of groups) {
+        try {
+          await syncDatabase(dbId, mappings, tasks, report);
+        } catch (e) {
+          report.problems.add(e.message);
+        }
+        await saveLinks().catch((e) => report.problems.add(`Links not saved: ${e.message}`));
+      }
+    }
+    const summary =
+      `${report.imported} imported, ${report.updatedInSp} updated and ${report.deletedInSp} deleted in SP, ` +
+      `${report.updatedInNotion} updated and ${report.pushed} created in Notion`;
+    const problems = Array.from(report.problems);
+    problems.forEach((p) => log(`Problem: ${p}`));
+    if (!isManual) notifyAboutProblems(problems);
+    return problems.length ? `${summary}. Problems: ${problems.slice(0, 3).join(' | ')}` : summary;
+  }
+
+  /** Never runs twice at once. A manual request during a sync starts another one afterwards. */
+  function runSync({ isManual = false } = {}) {
+    if (currentRun) {
+      rerunRequested = rerunRequested || isManual;
+      return currentRun;
+    }
+    currentRun = (async () => {
+      let message;
+      let isManualRun = isManual;
+      do {
+        rerunRequested = false;
+        lastSyncAt = now();
+        try {
+          message = `Sync finished: ${await syncOnce(isManualRun)}`;
+        } catch (e) {
+          message = `Sync failed: ${e.message}`;
+        }
+        log(message);
+        isManualRun = rerunRequested;
+      } while (rerunRequested);
+      return message;
+    })().finally(() => {
+      currentRun = null;
+    });
+    return currentRun;
+  }
+
+  function runSyncIfDue() {
+    if (!token || now() - lastSyncAt < config.syncFrequency * 60000) return null;
+    return runSync();
+  }
+
+  /** Completes the Notion page as soon as the user checks off a task. */
+  async function onTaskComplete(payload) {
+    const task = payload && payload.task;
+    if (!token || !task) return;
+    const entry = Object.entries(links).find(([, link]) => link.taskId === task.id);
+    if (!entry || entry[1].done) return;
+    const [pageId, { dbId }] = entry;
+    const mappings = config.mappings.filter((m) => m.notionDbId === dbId && !mappingProblem(m));
+    if (!mappings.length) return;
+    const mapping = mappingForTask(mappings, task);
+    if (!mapping.completeStatus) return;
+
+    touchedTasks.add(task.id);
+    hooksInFlight.add(task.id);
+    try {
+      const page = await getPage(pageId);
+      const status = readStatus(page, mapping.statusProperty);
+      if (status === undefined || isTrashed(page)) return; // reported by the next sync
+      if (status !== mapping.completeStatus) await writeStatus(page, mapping, mapping.completeStatus);
+      if (links[pageId]) {
+        if (status !== mapping.completeStatus) links[pageId].openStatus = status;
+        Object.assign(links[pageId], { done: true, status: mapping.completeStatus });
+        await saveLinks();
+      }
+      api.showSnack({ msg: 'Notion task marked completed!', type: 'SUCCESS' });
+    } catch (e) {
+      log(`Could not complete the page in Notion, the next sync tries again: ${e.message}`);
+    } finally {
+      hooksInFlight.delete(task.id);
+    }
+  }
+
+  // --- API for the side panel. The token only ever goes in, never out. ---
+
+  const uiActions = {
+    getConfig: async () => ({
+      config,
+      hasToken: !!token,
+      projects: (await api.getAllProjects()).map((p) => ({ id: p.id, title: p.title })),
+    }),
+    saveConfig: async (newConfig) => {
+      config = cleanConfig(newConfig);
+      storage.setItem(CONFIG_KEY, JSON.stringify(config));
+      return { config };
+    },
+    setToken: async (newToken) => {
+      const value = typeof newToken === 'string' ? newToken.trim() : '';
+      if (value) await api.setSecret(TOKEN_SECRET_KEY, value);
+      else await api.deleteSecret(TOKEN_SECRET_KEY);
+      token = value || null;
+      unresolvablePages.clear();
+      return { hasToken: !!token };
+    },
+    listDatabases: async () => (token ? listDatabases() : []),
+    syncNow: () => runSync({ isManual: true }),
+    getLog: async () => logLines.join('\n'),
+  };
+
+  return { init, runSync, runSyncIfDue, onTaskComplete, uiActions };
+}
+
+// --- Start -----------------------------------------------------------------
+
+/** Super Productivity only forwards messages from this plugin's own panel. */
+function createMessageHandler(uiActions, ready) {
+  return async (message) => {
+    const { action, payload } = message || {};
+    if (!Object.prototype.hasOwnProperty.call(uiActions, action)) throw new Error('Unknown action');
+    await ready;
+    return uiActions[action](payload);
+  };
+}
+
+function startPlugin() {
+  const sync = createNotionSync({
+    api: PluginAPI,
+    storage: localStorage,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+  });
+  // Super Productivity shows an error for the plugin if this fails.
+  const ready = new Promise((resolve) => {
+    PluginAPI.onReady(async () => {
+      const start = sync.init();
+      resolve(start);
+      await start;
+      setInterval(() => sync.runSyncIfDue(), 5000); // stopped by the app when the plugin is disabled
+    });
+  });
+
+  PluginAPI.onMessage(createMessageHandler(sync.uiActions, ready));
+  PluginAPI.registerHook(PluginAPI.Hooks.TASK_COMPLETE, async (payload) => {
+    await ready;
+    await sync.onTaskComplete(payload);
+  });
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  // Only for the tests in test/. Super Productivity does not define `module`.
+  module.exports = { CONFIG_KEY, createMessageHandler, createNotionSync, toRichText };
+} else {
+  startPlugin();
+}
