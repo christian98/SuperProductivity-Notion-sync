@@ -108,6 +108,8 @@
       let config = { syncFrequency: 1, mappings: [] };
       let projects = [];
       let databases = [];
+      let users = null; // people of the workspace, loaded once a mapping filters by assignee
+      let usersError = '';
       let hasToken = false;
 
       const byId = (id) => document.getElementById(id);
@@ -177,7 +179,8 @@
       function newMapping() {
         return {
           notionDbId: '', spProjectId: '', statusProperty: '', statusPropertyType: '', importStatuses: [],
-          completeStatus: '', deleteStatus: '', notesMapping: '', pushNewTasks: false, pushExisting: false,
+          completeStatus: '', doneStatuses: [], deleteStatus: '', notesMapping: '', assigneeProperty: '', assigneeId: '',
+          pushNewTasks: false, pushExisting: false,
           pushSince: 0, defaultPushStatus: '', pushNotesMapping: '',
         };
       }
@@ -197,18 +200,53 @@
           list.append(checkbox(label, mapping.importStatuses.includes(status), (isChecked) => {
             mapping.importStatuses = mapping.importStatuses.filter((s) => s !== status);
             if (isChecked) mapping.importStatuses.push(status);
+            if (isChecked && mapping.doneStatuses.includes(status)) {
+              mapping.doneStatuses = mapping.doneStatuses.filter((s) => s !== status);
+              renderMappings();
+            }
           }));
         }
+
+        // A status is either imported or done. Both lists show the same statuses, so a new render keeps the focus.
+        const doneList = el('div', { className: 'status-list' });
+        const removedDoneStatuses = mapping.doneStatuses.filter((s) => !options.includes(s));
+        for (const status of [...options, ...removedDoneStatuses]) {
+          if (status === mapping.completeStatus || status === mapping.deleteStatus) continue;
+          const label = removedDoneStatuses.includes(status) ? `${status} (not available)` : status;
+          doneList.append(checkbox(label, mapping.doneStatuses.includes(status), (isChecked) => {
+            mapping.doneStatuses = mapping.doneStatuses.filter((s) => s !== status);
+            if (isChecked) {
+              mapping.doneStatuses.push(status);
+              mapping.importStatuses = mapping.importStatuses.filter((s) => s !== status);
+              if (mapping.defaultPushStatus === status) mapping.defaultPushStatus = '';
+            }
+            renderMappings();
+          }));
+        }
+        const withoutStatus = (statuses, value) => statuses.filter((s) => s !== value);
+
         card.append(
           el('fieldset', {}, el('legend', { className: 'text-sm text-muted', textContent: 'Import tasks with these statuses' }), list),
           select('Status for completed tasks', 'Select a status', toOptions(options), mapping.completeStatus, (value) => {
             mapping.completeStatus = value;
-            mapping.importStatuses = mapping.importStatuses.filter((s) => s !== value);
+            mapping.importStatuses = withoutStatus(mapping.importStatuses, value);
+            mapping.doneStatuses = withoutStatus(mapping.doneStatuses, value);
             renderMappings();
           }),
+          el(
+            'fieldset',
+            {},
+            el('legend', { className: 'text-sm text-muted', textContent: 'Other statuses that complete the task (optional)' }),
+            el('p', {
+              className: 'text-sm text-muted',
+              textContent: 'For example a review after your work. Completing the task in Super Productivity leaves these statuses as they are.',
+            }),
+            doneList,
+          ),
           select('Status that deletes the task in Super Productivity (optional)', 'None', toOptions(options), mapping.deleteStatus, (value) => {
             mapping.deleteStatus = value;
-            mapping.importStatuses = mapping.importStatuses.filter((s) => s !== value);
+            mapping.importStatuses = withoutStatus(mapping.importStatuses, value);
+            mapping.doneStatuses = withoutStatus(mapping.doneStatuses, value);
             renderMappings();
           }),
           select(
@@ -225,6 +263,35 @@
         renderPushSettings(mapping, db, options, card);
       }
 
+      function renderAssigneeSettings(mapping, db, card) {
+        const peopleProperties = db.properties.filter((p) => p.type === 'people').map((p) => p.name);
+        if (!peopleProperties.length && !mapping.assigneeProperty) return;
+        card.append(select(
+          'Only import pages assigned to a person in',
+          'No filter, import pages of everyone',
+          toOptions(peopleProperties),
+          mapping.assigneeProperty,
+          async (value) => {
+            mapping.assigneeProperty = value;
+            mapping.assigneeId = '';
+            if (value && !users) await loadUsers();
+            renderMappings();
+          },
+        ));
+        if (!mapping.assigneeProperty) return;
+        if (users) {
+          card.append(select('Person', 'Select a person', users.map((u) => ({ value: u.id, label: u.name })), mapping.assigneeId,
+            (value) => { mapping.assigneeId = value; }));
+          return;
+        }
+        const retryBtn = el('button', { className: 'btn-text', textContent: 'Try again' });
+        retryBtn.addEventListener('click', async () => {
+          await loadUsers();
+          renderMappings();
+        });
+        card.append(el('p', { className: 'status text-sm text-muted', textContent: usersError || 'Loading people…' }), retryBtn);
+      }
+
       function renderPushSettings(mapping, db, statusOptions, card) {
         const box = el('div', { className: 'stack' });
         box.append(checkbox('Create Notion pages for new tasks', mapping.pushNewTasks, (isChecked) => {
@@ -234,7 +301,9 @@
           renderMappings();
         }));
         if (mapping.pushNewTasks) {
-          const pushStatuses = statusOptions.filter((s) => s !== mapping.completeStatus && s !== mapping.deleteStatus);
+          const pushStatuses = statusOptions.filter(
+            (s) => s !== mapping.completeStatus && s !== mapping.deleteStatus && !mapping.doneStatuses.includes(s),
+          );
           box.append(
             checkbox('Also for all open tasks that already exist in this project', mapping.pushExisting, (isChecked) => {
               mapping.pushExisting = isChecked;
@@ -292,11 +361,12 @@
               const property = candidates.find((p) => p.name === value);
               Object.assign(mapping, {
                 statusProperty: value, statusPropertyType: property ? property.type : '',
-                importStatuses: [], completeStatus: '', deleteStatus: '', defaultPushStatus: '',
+                importStatuses: [], completeStatus: '', doneStatuses: [], deleteStatus: '', defaultPushStatus: '',
               });
               renderMappings();
             },
           ));
+          renderAssigneeSettings(mapping, db, card);
           renderStatusSettings(mapping, db, card);
         }
 
@@ -319,7 +389,7 @@
       function findIncompleteMapping() {
         const index = config.mappings.findIndex(
           (m) => !m.notionDbId || !m.spProjectId || !m.statusProperty || !m.importStatuses.length || !m.completeStatus ||
-            (m.pushNewTasks && !m.defaultPushStatus),
+            (m.assigneeProperty && !m.assigneeId) || (m.pushNewTasks && !m.defaultPushStatus),
         );
         return index === -1 ? null : index + 1;
       }
@@ -354,6 +424,24 @@
         }
       }
 
+      async function loadUsers() {
+        try {
+          users = await request('listUsers');
+          usersError = '';
+        } catch (e) {
+          users = null;
+          usersError = /Notion 403/.test(e.message)
+            ? 'Notion does not share the people of the workspace with this connection. In the connection\'s ' +
+              'settings in Notion, turn on "Read user information without email addresses", then try again.'
+            : `Could not load the people: ${e.message}`;
+        }
+      }
+
+      async function loadUsersIfNeeded() {
+        users = null;
+        if (hasToken && config.mappings.some((m) => m.assigneeProperty)) await loadUsers();
+      }
+
       async function saveConfig() {
         config.syncFrequency = Number(byId('syncFrequency').value) || 1;
         config = (await request('saveConfig', config)).config;
@@ -380,6 +468,7 @@
         if (token) hasToken = (await request('setToken', token)).hasToken;
         showToken();
         await loadDatabases();
+        await loadUsersIfNeeded();
         renderMappings();
       });
 
@@ -387,6 +476,7 @@
         hasToken = (await request('setToken', '')).hasToken;
         showToken();
         await loadDatabases();
+        await loadUsersIfNeeded();
         renderMappings();
       });
 
@@ -402,7 +492,7 @@
         if (incomplete) {
           byId('mappingStatus').textContent =
             `Not saved: mapping ${incomplete} needs a database, project, status property, import status and complete status` +
-            ' (and a default status if push is on).';
+            ' (and a person if it filters by assignee, a default status if push is on).';
           return;
         }
         const duplicate = findDuplicateMapping();
@@ -448,6 +538,7 @@
           byId('syncFrequency').value = config.syncFrequency;
           showToken();
           await loadDatabases();
+          await loadUsersIfNeeded();
           renderMappings();
         } catch (e) {
           byId('authStatus').textContent = e.message;

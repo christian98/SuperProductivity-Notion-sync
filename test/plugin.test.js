@@ -6,6 +6,8 @@ const plugin = require('../plugin.js');
 const manifest = require('../manifest.json');
 
 const DB = '11111111-1111-1111-1111-111111111111';
+const ME = '22222222-2222-2222-2222-222222222222';
+const OTHER = '33333333-3333-3333-3333-333333333333';
 const pageId = (n) => `aaaaaaaa-aaaa-aaaa-aaaa-${String(n).padStart(12, '0')}`;
 // Without any tasks, the sync assumes that SP has not loaded them yet.
 const otherTask = () => ({ id: 'other', title: 'Other', projectId: 'X', isDone: false });
@@ -27,9 +29,9 @@ const apiError = ({ status, message, code, retryAfter }) =>
 async function setup({ mappings = [mapping()], pages = [], tasks = [], storage = {}, secrets = { notionToken: 'test' } } = {}) {
   const w = { pages: new Map(), tasks, archive: [], secrets, storage, failNext: [], snacks: [], time: 1000000, data: {} };
   let ids = 0;
-  w.page = (n, status, title = `Page ${n}`) => {
+  w.page = (n, status, title = `Page ${n}`, assignees) => {
     const old = w.pages.get(pageId(n));
-    w.pages.set(pageId(n), { status, title, created: old ? old.created : w.time });
+    w.pages.set(pageId(n), { status, title, created: old ? old.created : w.time, assignees: assignees || (old && old.assignees) });
   };
   pages.forEach((args) => w.page(...args));
   storage[plugin.CONFIG_KEY] = JSON.stringify({ mappings });
@@ -40,6 +42,7 @@ async function setup({ mappings = [mapping()], pages = [], tasks = [], storage =
     properties: {
       Name: { type: 'title', title: [{ plain_text: p.title }] },
       Status: { type: 'status', status: status ? { name: status } : null },
+      Assignee: { type: 'people', people: (p.assignees || []).map((id) => ({ object: 'user', id })) },
     },
   });
   const respond = (route, { method, body: data }) => {
@@ -49,18 +52,31 @@ async function setup({ mappings = [mapping()], pages = [], tasks = [], storage =
         const since = Date.parse(data.filter.created_time.on_or_after);
         return { results: pages.filter(([, p]) => p.created >= since).map((entry) => toPage(entry)) };
       }
-      const wanted = data.filter.or.map((f) => (f.status.is_empty ? null : f.status.equals));
+      const [statuses, assignee] = data.filter.and || [data.filter];
+      const wanted = statuses.or.map((f) => (f.status.is_empty ? null : f.status.equals));
       const shown = ([, p]) => p.staleStatus || p.status;
-      return { results: pages.filter((entry) => wanted.includes(shown(entry))).map((entry) => toPage(entry, shown(entry))) };
+      const isAssigned = ([, p]) => !assignee || (p.assignees || []).includes(assignee.people.contains);
+      return {
+        results: pages.filter((entry) => wanted.includes(shown(entry)) && isAssigned(entry)).map((entry) => toPage(entry, shown(entry))),
+      };
     }
     if (route.startsWith('/databases/')) {
-      return { properties: { Name: { type: 'title' }, Status: { type: 'status' }, Text: { type: 'rich_text' } } };
+      return {
+        properties: { Name: { type: 'title' }, Status: { type: 'status' }, Text: { type: 'rich_text' }, Assignee: { type: 'people' } },
+      };
+    }
+    if (route.startsWith('/users')) {
+      return {
+        results: [{ object: 'user', id: ME, type: 'person', name: 'Me' }, { object: 'user', id: 'bot', type: 'bot', name: 'Sync' }],
+        has_more: false,
+      };
     }
     if (method === 'POST' && route === '/pages') {
       if (w.onPush) w.onPush();
       const id = pageId(900 + ++ids);
-      const { Status, Name } = data.properties;
-      w.pages.set(id, { status: Status.status.name, title: Name.title[0].text.content, body: data, created: w.time });
+      const { Status, Name, Assignee } = data.properties;
+      const assignees = Assignee && Assignee.people.map((user) => user.id);
+      w.pages.set(id, { status: Status.status.name, title: Name.title[0].text.content, body: data, created: w.time, assignees });
       return toPage([id, w.pages.get(id)]);
     }
     const id = route.split('/')[2];
@@ -181,6 +197,72 @@ test('reopening works in both directions', async () => {
   await w.run();
   assert.equal(w.status(1), 'To Do', 'reopened in SP');
   assert.equal(w.tasks[0].isDone, false);
+});
+
+test('other done statuses complete the task and are never set back', async () => {
+  const w = await setup({
+    mappings: [mapping({ completeStatus: 'Review', doneStatuses: ['Released', 'Done'] })],
+    pages: [[1, 'To Do'], [2, 'To Do'], [3, 'To Do']],
+  });
+  await w.run();
+  w.page(1, 'Released'); // finished in Notion without the complete status
+  await w.run();
+  assert.equal(w.tasks[0].isDone, true);
+  assert.equal(w.status(1), 'Released');
+
+  w.page(2, 'Done'); // finished in Notion, then checked off in SP before a sync
+  await w.userCompletes(w.tasks[1]);
+  await w.run();
+  assert.equal(w.status(2), 'Done', 'not set back to the complete status');
+
+  await w.userCompletes(w.tasks[2]);
+  assert.equal(w.status(3), 'Review');
+  w.page(3, 'Released'); // the review is over
+  await w.run();
+  await w.run();
+  assert.deepEqual(w.tasks.map((t) => t.isDone), [true, true, true]);
+  assert.deepEqual([w.status(1), w.status(2), w.status(3)], ['Released', 'Done', 'Released']);
+});
+
+test('reopening from another done status works in both directions', async () => {
+  const w = await setup({
+    mappings: [mapping({ importStatuses: ['To Do', 'Doing'], completeStatus: 'Review', doneStatuses: ['Released'] })],
+    pages: [[1, 'Doing'], [2, 'To Do']],
+  });
+  await w.run();
+  w.page(1, 'Released');
+  await w.run();
+  w.tasks[0].isDone = false;
+  await w.run();
+  assert.equal(w.status(1), 'Doing', 'reopened in SP: back to the last open status');
+
+  await w.userCompletes(w.tasks[1]);
+  w.page(2, 'Released');
+  await w.run();
+  w.page(2, 'To Do'); // sent back in Notion
+  await w.run();
+  assert.deepEqual(w.tasks.map((t) => t.isDone), [false, false]);
+});
+
+test('an archived task does not set back a page in another done status', async () => {
+  const w = await setup({
+    mappings: [mapping({ completeStatus: 'Review', doneStatuses: ['Released'] })],
+    pages: [[1, 'To Do'], [2, 'To Do']],
+  });
+  await w.run();
+  w.page(1, 'Released');
+  w.archive.push({ ...w.tasks.shift(), isDone: true });
+  await w.run();
+  assert.equal(w.status(1), 'Released');
+});
+
+test('push is skipped when its default status counts as done', async () => {
+  const w = await setup({
+    mappings: [mapping({ doneStatuses: ['Backlog'], pushNewTasks: true, pushSince: 500, defaultPushStatus: 'Backlog' })],
+    tasks: [{ id: 'new', title: 'New', projectId: 'P', isDone: false, created: 600 }],
+  });
+  assert.match(await w.run(), /Push skipped: the default status is also a done or the delete status/);
+  assert.equal(w.pages.size, 0);
 });
 
 test('a task deleted in SP is not imported again', async () => {
@@ -430,6 +512,45 @@ test('a page whose task was deleted is imported again into a new project', async
   await w.sync.uiActions.saveConfig({ mappings: [mapping({ spProjectId: 'Q' })] });
   await w.run();
   assert.deepEqual(w.tasks.map((t) => [t.title, t.projectId]), [['Other', 'X'], ['Page 1', 'Q']]);
+});
+
+test('the assignee filter imports only pages assigned to the person', async () => {
+  const w = await setup({
+    mappings: [mapping({ assigneeProperty: 'Assignee', assigneeId: ME })],
+    pages: [[1, 'To Do', 'Mine', [ME, OTHER]], [2, 'To Do', 'Theirs', [OTHER]], [3, 'To Do', 'Nobody\'s']],
+  });
+  await w.run();
+  assert.deepEqual(w.tasks.map((t) => t.title), ['Mine']);
+  w.page(1, 'To Do', 'Mine', [OTHER]); // reassigned: the task stays as it is, and so does the page
+  await w.run();
+  await w.run();
+  assert.deepEqual(w.tasks.map((t) => [t.title, t.isDone]), [['Mine', false]]);
+  assert.equal(w.status(1), 'To Do');
+});
+
+test('a mapping that filters by assignee without a person is skipped', async () => {
+  const w = await setup({ mappings: [mapping({ assigneeProperty: 'Assignee' })], pages: [[1, 'To Do', 'Mine', [ME]]] });
+  assert.match(await w.run(), /Mapping 1 skipped: no person selected for the assignee filter/);
+  assert.equal(w.tasks.length, 0);
+});
+
+test('pages pushed with the assignee filter are assigned to the person', async () => {
+  const w = await setup({
+    mappings: [mapping({
+      assigneeProperty: 'Assignee', assigneeId: ME, importStatuses: ['To Do', 'Backlog'],
+      pushNewTasks: true, pushSince: 500, defaultPushStatus: 'Backlog',
+    })],
+    tasks: [{ id: 'new', title: 'New', projectId: 'P', isDone: false, created: 600 }],
+  });
+  await w.run();
+  await w.run();
+  assert.deepEqual([...w.pages.values()].map((p) => p.assignees), [[ME]]);
+  assert.equal(w.tasks.length, 1, 'the pushed page is linked, not imported again');
+});
+
+test('the panel can choose from the people of the workspace, without bots', async () => {
+  const w = await setup();
+  assert.deepEqual(await w.sync.uiActions.listUsers(), [{ id: ME, name: 'Me' }]);
 });
 
 test('links that cannot be saved do not create duplicates', async () => {
