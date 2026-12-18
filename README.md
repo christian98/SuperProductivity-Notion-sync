@@ -21,28 +21,38 @@ The plugin remembers the state of both sides after each sync and only acts on wh
 | Page gets the Complete Status | Task is completed in SP |
 | Task or page is reopened | The other side is reopened too. In Notion, the page goes back to its last open status |
 | Page gets any other status that is not imported | Nothing, the task stays open |
-| Page gets the Delete Status | Open task is deleted in SP |
-| Page is moved to the trash or no longer shared | Nothing, the task stays as it is |
+| Page gets the Delete Status | Open task is deleted in SP, unless it was completed or reopened since |
+| Page is moved to the trash or no longer shared | Nothing, the task stays as it is. The page is checked again once an hour |
+| Task is completed and archived before a sync | Page gets the Complete Status, whatever its status |
 | Imported task is deleted in SP | The page stays as it is and is not imported again while it keeps an import status |
 | Task is finished as "won't do" | Nothing |
+| A copy of a task keeps the "Open in Notion" link (repeated, duplicated or restored from the archive) | If the page is completed, nothing changes. The copy follows the page once one of them changes |
 
 Titles and notes are only copied when a task or page is created. Later edits are not synced.
 
-Use the plugin on one device only if your tasks are synced between devices. Two devices can otherwise import the same new page at the same time.
+## Known limits
+
+- Use the plugin on one device only if your tasks are synced between devices. Two devices can otherwise import the same new page at the same time.
+- Each Notion database and Super Productivity project can be connected by one mapping only. Select all statuses to import in that mapping.
+- Tasks that you move into a mapped project later are not pushed, unless you also push existing tasks.
+- A task that you deleted comes back only after its page has left the import statuses and entered them again. Removing a status from a mapping and adding it back counts as leaving, and so does connecting the database to another project.
+- If the answer to a new page gets lost, the next sync looks for a page with the same title created since then and links it. This works only while the app keeps running.
+- Pages outside the import statuses need one request each, so up to 20 of them are checked per database and sync.
+- About 1,400 links fit into the plugin's synced data (256 KB). Beyond that, the sync shows "Links not saved" and keeps the links until the app is closed.
+- Databases with several data sources are not supported, because the plugin uses the Notion API version 2022-06-28.
 
 ---
 
 ## 🚀 Installation & Setup
 
-### 1. Build the Plugin File
-Requires Super Productivity 20.3.2 or newer. Run `npm run build` in this repository to create `SuperProductivity-Notion-sync.zip`. *(Do not unzip it!)*
+### 1. Download the Plugin
+Requires Super Productivity 20.0.0 or newer. Download `notion-two-way-sync.zip` from the [latest release](https://github.com/christian98/SuperProductivity-Notion-sync/releases/latest). *(Do not unzip it!)*
 
 ### 2. Install in Super Productivity
-1. Open Super Productivity.
-2. Click the **Settings** option at the bottom of the left side menu.
-3. Select the **Plugins** tab in the top row.
-4. Under "Install Plugin", click **Choose Plugin File** and select the `SuperProductivity-Notion-sync.zip` file.
-5. You should now see a new **Notion Two-Way Sync** icon in the top right menu. Clicking this icon opens the side panel on the right side.
+1. Open **Settings** → **Plugins** → **Community**.
+2. Click **Install from file** and select `notion-two-way-sync.zip`.
+3. Turn the plugin on.
+4. A new **Notion Two-Way Sync** icon (two arrows) appears at the top right. Clicking it opens the side panel.
 
 ### 3. Generate a Notion Integration Token
 Notion requires a secret token so the plugin can securely read your databases.
@@ -61,12 +71,12 @@ Notion requires a secret token so the plugin can securely read your databases.
 5. Click **Confirm**.
 
 ### 5. Connect and Map in the Plugin
-1. Open the **Notion Sync** side panel in Super Productivity.
-2. Paste your Internal Integration Secret into the **Access Token** field and click **Save Credentials & Connect**. The plugin will securely fetch all databases you shared with it.
-3. Click **Add Mapping** to link a Notion Database to a Super Productivity Project.
-4. Set up your desired import statuses and complete status.
-5. *(Optional)* Select a **Task Notes Mapping** to pull in a database description property, or pull in the full Notion Page Body. *(Note: Pulling the full page body adds a slight delay to respect Notion's API rate limits).*
-6. Click **Save Mappings** and then **Sync Now** to pull in your tasks!
+1. Open the **Notion Two-Way Sync** side panel in Super Productivity.
+2. Paste your Internal Integration Secret into **Access token** and click **Save and connect**. The plugin loads all databases you shared with the connection.
+3. Click **Add mapping** and choose a Notion database, a Super Productivity project and the status property.
+4. Choose the statuses to import and the status for completed tasks.
+5. *(Optional)* Copy a property or the page content into the task notes. The page content needs an extra request per task, so the first sync takes longer.
+6. Click **Save mappings** and then **Sync now**.
 
 ---
 
@@ -76,13 +86,22 @@ There are no dependencies. The tests need Node.js 20 or newer.
 
 ```bash
 npm test        # unit tests with an in-memory Notion and Super Productivity
-npm run build   # creates SuperProductivity-Notion-sync.zip
+npm run build   # creates notion-two-way-sync.zip
 ```
 
+To publish a release, set the new `version` in `manifest.json`, commit it and push a tag with the same version:
+
+```bash
+git tag v1.3.0
+git push origin v1.3.0
+```
+
+The [release workflow](.github/workflows/release.yml) then runs the tests, builds the plugin file and publishes it with its SHA-256.
+
 ## Technical Architecture
-- **`manifest.json`**: Declares plugin permissions and capabilities.
+- **`manifest.json`**: Declares permissions, the only allowed host and which data goes to Notion.
 - **`plugin.js`**: Runs in the Super Productivity window. Owns the token, all Notion requests and the sync.
-- **`index.html`**: The side panel. Sends requests to `plugin.js` with `postMessage` and never receives the token.
+- **`index.html`**: The side panel. Sends requests to `plugin.js` (`PluginAPI.onMessage`) and never receives the token.
 
 Where data is stored:
 - **Token:** in Super Productivity's secret store. It is not encrypted, but it is never synced or exported, and it is deleted when you uninstall the plugin.
@@ -96,8 +115,12 @@ Where data is stored:
 - Several mappings on one database no longer complete each other's tasks.
 - Page links are stored separately instead of as invisible characters in the title. Titles with `#tags` no longer create duplicates.
 - Reopening works in both directions, and tasks deleted in SP are not imported again.
+- Copies of a task, failed lookups and lost answers from Notion no longer complete tasks or create duplicates.
+- Completions of archived tasks reach Notion, even if the archive could not be loaded at first.
 - Push only covers tasks created after it was enabled, unless you choose otherwise. Subtasks are skipped and long notes are no longer cut off at 2,000 characters.
 - The token is kept in the secret store, and only the plugin's own panel can talk to the background script.
+- Requests go through `PluginAPI.request`, so the app itself blocks every host except `api.notion.com`.
 - Names from Notion are never inserted as HTML.
 - Removed the unused `corsproxy.io` host.
-- Requests respect Notion's rate limit, are retried when needed and show Notion's error message.
+- Requests respect Notion's rate limit and its requested wait, and are retried when needed. New problems of the automatic sync are shown once.
+- The panel uses the app's own design, including dark mode.

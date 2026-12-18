@@ -3,12 +3,36 @@
   "name": "Notion Two-Way Sync",
   "version": "1.3.0",
   "description": "Syncs your Super Productivity projects with Notion databases.",
+  "author": "christian98, based on a plugin by punchkicker",
   "manifestVersion": 1,
-  "minSupVersion": "20.3.2",
+  "minSupVersion": "20.0.0",
+  "icon": "icon.svg",
   "iFrame": true,
   "sidePanel": true,
-  "permissions": ["http", "getTasks", "updateTask", "addTask", "deleteTask"],
   "hooks": ["taskComplete"],
+  "permissions": [
+    "http",
+    "getTasks",
+    "getArchivedTasks",
+    "addTask",
+    "updateTask",
+    "deleteTask",
+    "getAllProjects",
+    "setSecret",
+    "getSecret",
+    "deleteSecret",
+    "persistDataSynced",
+    "loadSyncedData",
+    "showSnack"
+  ],
   "allowedHosts": ["api.notion.com"],
-  "icon": "table_chart"
+  "dataSharing": [
+    {
+      "recipient": "Notion",
+      "hosts": ["api.notion.com"],
+      "data": ["credentials", "taskStatus"],
+      "optionalData": ["taskTitles", "taskNotes"],
+      "privacyPolicyUrl": "https://www.notion.com/help/privacy"
+    }
+  ]
 }
