@@ -92,8 +92,8 @@ npm run build   # creates notion-two-way-sync.zip
 To publish a release, set the new `version` in `manifest.json`, commit it and push a tag with the same version:
 
 ```bash
-git tag v1.3.0
-git push origin v1.3.0
+git tag v1.3.1
+git push origin v1.3.1
 ```
 
 The [release workflow](.github/workflows/release.yml) then runs the tests, builds the plugin file and publishes it with its SHA-256.
@@ -110,7 +110,7 @@ Where data is stored:
 
 ## Changes compared to the original
 
-**Unreleased**
+**1.3.1 (December 2026)**
 - The token of the original plugin is removed from local storage and moved into the secret store.
 - Changing the sync frequency no longer undoes mappings saved right after it.
 
