@@ -97,8 +97,8 @@ npm run build   # creates notion-two-way-sync.zip
 To publish a release, set the new `version` in `manifest.json`, commit it and push a tag with the same version:
 
 ```bash
-git tag v1.3.1
-git push origin v1.3.1
+git tag v1.4.0
+git push origin v1.4.0
 ```
 
 The [release workflow](.github/workflows/release.yml) then runs the tests, builds the plugin file and publishes it with its SHA-256.
@@ -115,7 +115,7 @@ Where data is stored:
 
 ## Changes compared to the original
 
-**Unreleased**
+**1.4.0 (December 2026)**
 - Optional assignee filter: a mapping can import only pages assigned to one person. Pages it pushes are assigned to that person.
 - Other done statuses: besides the complete status, further statuses can complete the task. Completing a task in SP leaves a page in such a status as it is.
 
