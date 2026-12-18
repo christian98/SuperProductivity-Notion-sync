@@ -418,12 +418,12 @@
       });
 
       byId('syncFrequency').addEventListener('change', async () => {
-        // Saves the frequency only, without unfinished changes to the mappings.
+        // Saves the frequency only: unfinished changes to the mappings stay unsaved, and mappings
+        // saved at the same time ("Save mappings" right after editing this field) stay saved.
         try {
-          const saved = (await request('getConfig')).config;
-          saved.syncFrequency = Number(byId('syncFrequency').value) || 1;
-          config.syncFrequency = (await request('saveConfig', saved)).config.syncFrequency;
-          byId('syncFrequency').value = config.syncFrequency;
+          const { syncFrequency } = await request('saveFrequency', Number(byId('syncFrequency').value) || 1);
+          config.syncFrequency = syncFrequency;
+          byId('syncFrequency').value = syncFrequency;
         } catch (e) {
           byId('syncStatusText').textContent = e.message;
         }

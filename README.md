@@ -92,8 +92,8 @@ npm run build   # creates notion-two-way-sync.zip
 To publish a release, set the new `version` in `manifest.json`, commit it and push a tag with the same version:
 
 ```bash
-git tag v1.3.0
-git push origin v1.3.0
+git tag v1.3.1
+git push origin v1.3.1
 ```
 
 The [release workflow](.github/workflows/release.yml) then runs the tests, builds the plugin file and publishes it with its SHA-256.
@@ -104,11 +104,15 @@ The [release workflow](.github/workflows/release.yml) then runs the tests, build
 - **`index.html`**: The side panel. Sends requests to `plugin.js` (`PluginAPI.onMessage`) and never receives the token.
 
 Where data is stored:
-- **Token:** in Super Productivity's secret store. It is not encrypted, but it is never synced or exported, and it is deleted when you uninstall the plugin.
+- **Token:** in Super Productivity's secret store. It is not encrypted, but it is never synced or exported, and it is deleted when you uninstall the plugin. The original Notion Sync plugin kept its token in plain text in local storage: on start, this plugin removes it from there and uses it if no token is saved yet. Uninstall the original plugin, because it stops syncing without its token.
 - **Links between pages and tasks:** in the plugin's synced data. If they are lost, they are rebuilt from the "Open in Notion" link in the task notes.
 - **Mappings:** in the local storage of the device.
 
 ## Changes compared to the original
+
+**1.3.1 (December 2026)**
+- The token of the original plugin is removed from local storage and moved into the secret store.
+- Changing the sync frequency no longer undoes mappings saved right after it.
 
 **1.3.0 (December 2026)**
 - Tasks are only completed if the Notion page really has the Complete Status.
