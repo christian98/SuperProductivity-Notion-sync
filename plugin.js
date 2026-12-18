@@ -81,6 +81,21 @@ function statusFilter(mapping) {
   };
 }
 
+/** Only pages assigned to the mapping's person, if the mapping filters by assignee. */
+function importFilter(mapping) {
+  if (!mapping.assigneeProperty) return statusFilter(mapping);
+  return {
+    and: [statusFilter(mapping), { property: mapping.assigneeProperty, people: { contains: mapping.assigneeId } }],
+  };
+}
+
+function isAssignedTo(page, mapping) {
+  if (!mapping.assigneeProperty) return true;
+  const prop = (page.properties || {})[mapping.assigneeProperty];
+  const people = (prop && prop.type === 'people' && prop.people) || [];
+  return people.some((user) => normalizeId(user.id) === normalizeId(mapping.assigneeId));
+}
+
 function propertyToText(prop) {
   if (!prop) return '';
   const value = prop[prop.type];
@@ -144,16 +159,19 @@ function toRichText(text) {
 
 function cleanMapping(raw) {
   const str = (key) => (typeof raw[key] === 'string' ? raw[key] : '');
-  const statuses = Array.isArray(raw.importStatuses) ? raw.importStatuses : [];
+  const strings = (key) => (Array.isArray(raw[key]) ? raw[key].filter((s) => typeof s === 'string') : []);
   return {
     notionDbId: str('notionDbId'),
     spProjectId: str('spProjectId'),
     statusProperty: str('statusProperty'),
     statusPropertyType: str('statusPropertyType'),
-    importStatuses: statuses.filter((s) => typeof s === 'string'),
+    importStatuses: strings('importStatuses'),
     completeStatus: str('completeStatus'),
+    doneStatuses: strings('doneStatuses'),
     deleteStatus: str('deleteStatus'),
     notesMapping: str('notesMapping'),
+    assigneeProperty: str('assigneeProperty'),
+    assigneeId: str('assigneeId'),
     pushNewTasks: raw.pushNewTasks === true,
     pushExisting: raw.pushExisting === true,
     pushSince: Number(raw.pushSince) || 0,
@@ -178,6 +196,7 @@ function mappingProblem(mapping) {
   if (!mapping.notionDbId || !mapping.spProjectId) return 'database or project is missing';
   if (!mapping.statusProperty) return 'no status property selected';
   if (!mapping.importStatuses.length) return 'no import status selected';
+  if (mapping.assigneeProperty && !mapping.assigneeId) return 'no person selected for the assignee filter';
   return null;
 }
 
@@ -197,17 +216,28 @@ function isWontDo(task) {
  * duplicated and restored tasks copy these notes, so a completed or deleted page
  * may belong to an older task: then the open task is left alone.
  */
-function decideAction({ taskDone, status, link, isActive, completeStatus, deleteStatus }) {
+/** The complete status and the other statuses that count as done, e.g. a review after the work. */
+function isDoneStatus(mapping, status) {
+  return !!status && (status === mapping.completeStatus || mapping.doneStatuses.includes(status));
+}
+
+/** Pages with these statuses are never imported, even if they are import statuses too. */
+function isFinalStatus(mapping, status) {
+  return isDoneStatus(mapping, status) || (!!mapping.deleteStatus && status === mapping.deleteStatus);
+}
+
+function decideAction({ taskDone, status, link, isActive, mapping }) {
   const isKnown = link.status !== undefined;
   const pageChanged = isKnown && status !== link.status;
 
-  if (deleteStatus && status === deleteStatus) {
+  if (mapping.deleteStatus && status === mapping.deleteStatus) {
     // Never delete a task that the user completed or reopened in the meantime.
     return pageChanged && !taskDone && !link.done ? 'deleteInSp' : 'none';
   }
-  const isComplete = !!completeStatus && status === completeStatus;
+  // A page that is done already keeps its status, so completing never moves a ticket backwards.
+  const isComplete = isDoneStatus(mapping, status);
   if (taskDone && !isComplete) {
-    if (!link.done) return completeStatus ? 'completeInNotion' : 'none';
+    if (!link.done) return mapping.completeStatus ? 'completeInNotion' : 'none';
     return isActive && pageChanged ? 'reopenInSp' : 'none';
   }
   if (!taskDone && isComplete && isKnown) {
@@ -221,9 +251,10 @@ function decideAction({ taskDone, status, link, isActive, completeStatus, delete
 function createNotionSync({ api, storage, sleep, now }) {
   let config = cleanConfig({});
   let token = null;
-  // pageId -> { taskId, dbId, status, done, openStatus, gone, unavailable }
+  // pageId -> { taskId, dbId, status, done, openStatus, gone, unavailable, otherAssignee }
   // status/done: both sides after the last sync. openStatus: where to go back to when reopened.
   // gone: project of a task deleted in SP. unavailable: page in the trash or no longer shared.
+  // otherAssignee: page no longer assigned to the person that the mapping filters by.
   let links = {};
   let savedLinks = '{}';
   let hasUnsavedLinks = false;
@@ -394,6 +425,17 @@ function createNotionSync({ api, storage, sleep, now }) {
     }));
   }
 
+  /** Needs the capability "Read user information without email addresses", otherwise Notion answers 403. */
+  async function listUsers() {
+    const users = await fetchAllPages((cursor) =>
+      notion('GET', `/users?page_size=100${cursor ? `&start_cursor=${encodeURIComponent(cursor)}` : ''}`),
+    );
+    return users
+      .filter((user) => user.type === 'person')
+      .map((user) => ({ id: user.id, name: user.name || user.id }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
   // --- Sync steps ---
 
   function linksOf(dbId) {
@@ -452,12 +494,11 @@ function createNotionSync({ api, storage, sleep, now }) {
     if (!mapping.completeStatus) return false;
     const page = hit ? hit.page : await getPage(pageId);
     const status = readStatus(page, mapping.statusProperty);
-    const isFinal = status === mapping.completeStatus || status === mapping.deleteStatus;
-    if (!isTrashed(page) && status !== undefined && !isFinal) {
+    if (!isTrashed(page) && status !== undefined && !isFinalStatus(mapping, status)) {
       await writeStatus(page, mapping, mapping.completeStatus);
       report.updatedInNotion++;
     }
-    Object.assign(link, { done: true, status: mapping.completeStatus });
+    Object.assign(link, { done: true, status: isDoneStatus(mapping, status) ? status : mapping.completeStatus });
     return true;
   }
 
@@ -566,6 +607,7 @@ function createNotionSync({ api, storage, sleep, now }) {
       if (link.unavailable && now() - (lastCheckedAt.get(pageId) || 0) < UNAVAILABLE_CHECK_MS) continue;
       const isSettled =
         link.unavailable ||
+        link.otherAssignee ||
         (link.status === undefined
           ? lastCheckedAt.has(pageId) // restored link that was left alone
           : !link.done && !task.isDone && !isImportStatus(link.status));
@@ -594,17 +636,20 @@ function createNotionSync({ api, storage, sleep, now }) {
       return;
     }
     delete link.unavailable;
+    // Assigned to someone else since: checked in the background like pages outside the import statuses.
+    if (isAssignedTo(page, mapping)) delete link.otherAssignee;
+    else link.otherAssignee = true;
     const status = readStatus(page, mapping.statusProperty);
     if (status === undefined) {
       report.problems.add(`Status property "${mapping.statusProperty}" not found in Notion`);
       return;
     }
-    const { completeStatus, deleteStatus } = mapping;
-    const isFinal = status === completeStatus || status === deleteStatus;
+    const { completeStatus } = mapping;
+    const isFinal = isFinalStatus(mapping, status);
     const isActive = !isFinal && mappings.some((m) => m.importStatuses.includes(status));
     if (touchedTasks.has(task.id)) return;
 
-    const action = decideAction({ taskDone: !!task.isDone, status, link, isActive, completeStatus, deleteStatus });
+    const action = decideAction({ taskDone: !!task.isDone, status, link, isActive, mapping });
     if (action === 'reopenInSp' && !isFresh) {
       // Right after the user completed the task, the query can still return the old status.
       await reconcile(mappings, pageId, await getPage(pageId), task, report, true);
@@ -617,10 +662,8 @@ function createNotionSync({ api, storage, sleep, now }) {
       Object.assign(link, { done: true, status: completeStatus });
       report.updatedInNotion++;
     } else if (action === 'reopenInNotion') {
-      // The mapping may have changed since, so never go back to the complete or delete status.
-      const target = [link.openStatus, ...mapping.importStatuses].find(
-        (s) => s && s !== completeStatus && s !== deleteStatus,
-      );
+      // The mapping may have changed since, so never go back to a done or the delete status.
+      const target = [link.openStatus, ...mapping.importStatuses].find((s) => s && !isFinalStatus(mapping, s));
       if (!target) return;
       await writeStatus(page, mapping, target);
       Object.assign(link, { done: false, status: target });
@@ -703,8 +746,8 @@ function createNotionSync({ api, storage, sleep, now }) {
 
   async function pushNewTasks(dbId, mapping, report) {
     if (!mapping.pushNewTasks || !mapping.defaultPushStatus) return;
-    if ([mapping.completeStatus, mapping.deleteStatus].includes(mapping.defaultPushStatus)) {
-      report.problems.add('Push skipped: the default status is also the complete or delete status');
+    if (isFinalStatus(mapping, mapping.defaultPushStatus)) {
+      report.problems.add('Push skipped: the default status is also a done or the delete status');
       return;
     }
     const candidates = selectTasksToPush(mapping, await api.getTasks());
@@ -722,6 +765,12 @@ function createNotionSync({ api, storage, sleep, now }) {
     if (notesTarget && !canPushNotes) {
       report.problems.add(`Notes not pushed: "${notesTarget}" is not a text property`);
     }
+    // Assigned to the filtered person, so the new page is imported like the others.
+    const { assigneeProperty } = mapping;
+    if (assigneeProperty && (properties[assigneeProperty] || {}).type !== 'people') {
+      report.problems.add(`Push skipped: "${assigneeProperty}" is not a person property`);
+      return;
+    }
 
     for (const task of candidates) {
       try {
@@ -732,6 +781,7 @@ function createNotionSync({ api, storage, sleep, now }) {
             [mapping.statusProperty]: statusValue(statusType, mapping.defaultPushStatus),
           },
         };
+        if (assigneeProperty) body.properties[assigneeProperty] = { people: [{ id: mapping.assigneeId }] };
         if (task.notes && canPushNotes) {
           const richText = toRichText(task.notes);
           if (notesTarget === PAGE_BODY) {
@@ -757,10 +807,9 @@ function createNotionSync({ api, storage, sleep, now }) {
   async function syncDatabase(dbId, mappings, tasks, report) {
     const active = new Map();
     for (const mapping of mappings) {
-      for (const page of await queryPages(dbId, statusFilter(mapping))) {
+      for (const page of await queryPages(dbId, importFilter(mapping))) {
         const status = readStatus(page, mapping.statusProperty);
-        const isFinal = status === mapping.completeStatus || status === mapping.deleteStatus;
-        if (!isFinal && !active.has(page.id)) active.set(page.id, { page, mapping });
+        if (!isFinalStatus(mapping, status) && !active.has(page.id)) active.set(page.id, { page, mapping });
       }
     }
     const tasksById = new Map(tasks.map((t) => [t.id, t]));
@@ -873,10 +922,11 @@ function createNotionSync({ api, storage, sleep, now }) {
       const page = await getPage(pageId);
       const status = readStatus(page, mapping.statusProperty);
       if (status === undefined || isTrashed(page)) return; // reported by the next sync
-      if (status !== mapping.completeStatus) await writeStatus(page, mapping, mapping.completeStatus);
+      const isDone = isDoneStatus(mapping, status);
+      if (!isDone) await writeStatus(page, mapping, mapping.completeStatus);
       if (links[pageId]) {
-        if (status !== mapping.completeStatus) links[pageId].openStatus = status;
-        Object.assign(links[pageId], { done: true, status: mapping.completeStatus });
+        if (!isFinalStatus(mapping, status)) links[pageId].openStatus = status;
+        Object.assign(links[pageId], { done: true, status: isDone ? status : mapping.completeStatus });
         await saveLinks();
       }
       api.showSnack({ msg: 'Notion task marked completed!', type: 'SUCCESS' });
@@ -915,6 +965,7 @@ function createNotionSync({ api, storage, sleep, now }) {
       return { hasToken: !!token };
     },
     listDatabases: async () => (token ? listDatabases() : []),
+    listUsers: async () => (token ? listUsers() : []),
     syncNow: () => runSync({ isManual: true }),
     getLog: async () => logLines.join('\n'),
   };

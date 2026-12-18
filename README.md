@@ -6,10 +6,11 @@ Syncs your [Notion](https://www.notion.so/) databases with [Super Productivity](
 
 ## Features
 - **Multi-Database Mapping:** Connect multiple Notion databases to different Super Productivity projects simultaneously.
-- **Custom Status Mapping:** Choose exactly which Notion statuses (e.g., "To Do", "In Progress", or even Blank) import into Super Productivity, and which status is applied when a task is completed.
+- **Custom Status Mapping:** Choose exactly which Notion statuses (e.g., "To Do", "In Progress", or even Blank) import into Super Productivity, and which status is applied when a task is completed. Further statuses, like a review after your work, can complete the task too.
 - **Deep Content Sync:** Pull specific database properties (like "Summary") or the entire block-based Page Body into Super Productivity's Notes field using a built-in Markdown converter.
 - **Offline Resolution:** Completions made while you were offline are sent to Notion with the next sync.
 - **Push:** Optionally create Notion pages for new Super Productivity tasks.
+- **Assignee Filter:** Optionally import only pages assigned to one person, for example your own tickets from a team's database.
 
 ## How the sync decides
 
@@ -17,15 +18,17 @@ The plugin remembers the state of both sides after each sync and only acts on wh
 
 | What happened | Result |
 |---|---|
-| Task completed in SP | Page gets the Complete Status |
-| Page gets the Complete Status | Task is completed in SP |
+| Task completed in SP | Page gets the Complete Status, unless it has one of the other done statuses already |
+| Page gets the Complete Status or one of the other done statuses | Task is completed in SP |
+| Page moves on from one done status to another, e.g. from review to released | Nothing, the task stays completed |
 | Task or page is reopened | The other side is reopened too. In Notion, the page goes back to its last open status |
 | Page gets any other status that is not imported | Nothing, the task stays open |
 | Page gets the Delete Status | Open task is deleted in SP, unless it was completed or reopened since |
 | Page is moved to the trash or no longer shared | Nothing, the task stays as it is. The page is checked again once an hour |
-| Task is completed and archived before a sync | Page gets the Complete Status, whatever its status |
+| Task is completed and archived before a sync | Page gets the Complete Status, unless it has a done or the Delete Status already |
 | Imported task is deleted in SP | The page stays as it is and is not imported again while it keeps an import status |
 | Task is finished as "won't do" | Nothing |
+| Page is assigned to someone else (assignee filter) | Nothing, the task stays as it is. Completing it still completes the page, so delete the task if the page is no longer yours |
 | A copy of a task keeps the "Open in Notion" link (repeated, duplicated or restored from the archive) | If the page is completed, nothing changes. The copy follows the page once one of them changes |
 
 Titles and notes are only copied when a task or page is created. Later edits are not synced.
@@ -40,6 +43,7 @@ Titles and notes are only copied when a task or page is created. Later edits are
 - Pages outside the import statuses need one request each, so up to 20 of them are checked per database and sync.
 - About 1,400 links fit into the plugin's synced data (256 KB). Beyond that, the sync shows "Links not saved" and keeps the links until the app is closed.
 - Databases with several data sources are not supported, because the plugin uses the Notion API version 2022-06-28.
+- Turning on the assignee filter does not remove tasks that were imported before it.
 
 ---
 
@@ -74,9 +78,10 @@ Notion requires a secret token so the plugin can securely read your databases.
 1. Open the **Notion Two-Way Sync** side panel in Super Productivity.
 2. Paste your Internal Integration Secret into **Access token** and click **Save and connect**. The plugin loads all databases you shared with the connection.
 3. Click **Add mapping** and choose a Notion database, a Super Productivity project and the status property.
-4. Choose the statuses to import and the status for completed tasks.
+4. Choose the statuses to import and the status for completed tasks. *(Optional)* Under **Other statuses that complete the task**, select the statuses that follow your work, e.g. "PM Review", "Ready for Release" and "Done". Each of them completes the task, and completing a task never changes them.
 5. *(Optional)* Copy a property or the page content into the task notes. The page content needs an extra request per task, so the first sync takes longer.
-6. Click **Save mappings** and then **Sync now**.
+6. *(Optional)* To import only the pages of one person, choose a person property under **Only import pages assigned to a person in** and select the person. The list of people needs the capability **Read user information without email addresses**, which you can turn on in the connection's settings in Notion. Pages that push creates for this mapping are assigned to that person.
+7. Click **Save mappings** and then **Sync now**.
 
 ---
 
@@ -92,8 +97,8 @@ npm run build   # creates notion-two-way-sync.zip
 To publish a release, set the new `version` in `manifest.json`, commit it and push a tag with the same version:
 
 ```bash
-git tag v1.3.1
-git push origin v1.3.1
+git tag v1.4.0
+git push origin v1.4.0
 ```
 
 The [release workflow](.github/workflows/release.yml) then runs the tests, builds the plugin file and publishes it with its SHA-256.
@@ -109,6 +114,10 @@ Where data is stored:
 - **Mappings:** in the local storage of the device.
 
 ## Changes compared to the original
+
+**1.4.0 (December 2026)**
+- Optional assignee filter: a mapping can import only pages assigned to one person. Pages it pushes are assigned to that person.
+- Other done statuses: besides the complete status, further statuses can complete the task. Completing a task in SP leaves a page in such a status as it is.
 
 **1.3.1 (December 2026)**
 - The token of the original plugin is removed from local storage and moved into the secret store.
